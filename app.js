@@ -14,6 +14,7 @@
   const loadRows=new Map();
   let analysisView, activeView = 'home';
   let holdProfileRevision = 0;
+  let afterGeneration = null; // deferred hold-data update while a route is being generated
   let dataset, routeGenerator, generatedCount = 0, betaFrame = 0, betaPaused = false, betaPlaybackIndex = 0, betaResult = null, betaAlternatives = [], activeBetaIndex = 0, currentPose = null, generating = false, currentProblem = null;
 
   function point(x, y) {
@@ -66,6 +67,7 @@
       });
     }
   }
+  const physicsBalanced=(e)=>Boolean(e && e.forceResidual<=.03 && e.torqueResidual<=.5);
   function drawLoadPanel(figure,balance,forceVisible) {
     const panel=$('board-3d-force-panel');
     panel.hidden=!forceVisible;
@@ -75,7 +77,10 @@
     const now=performance.now();
     if(!betaPaused && now-lastLoadReportAt<120)return;
     lastLoadReportAt=now;
-    const estimate=balance?ClimbGenIK.forceRanges(figure,balance):null;
+    // Physics poses report the solver's single static estimate per contact.
+    const estimate=!balance?null:figure?.physics
+      ?(physicsBalanced(balance)?{rows:balance.contacts.map(c=>({limb:c.limb,percent:100*c.magnitude,min:100*c.magnitude,max:100*c.magnitude})),scenarios:1}:null)
+      :ClimbGenIK.forceRanges(figure,balance);
     const status=$('hold-load-status');
     status.textContent=estimate ? (figure.motion?.airborne?'Static estimate during limb movement':'Estimated static load') :
       figure?'No reliable load estimate for this frame.':'Reveal beta to see load estimates.';
@@ -112,9 +117,9 @@
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
       const show=$('board-3d-forces').checked;
-      const forces=figure?.depth && show ? ClimbGenIK.supportForces(figure) : null;
-      const display=forces ? {...forces,beta:true,onHold:true,
-        contacts:ClimbGenIK.usableBalance(forces)?forces.contacts:[]} : null;
+      const forces=figure?.depth && show ? (figure.physics ? ClimbGenIK.contactEffort(figure) : ClimbGenIK.supportForces(figure)) : null;
+      const usable=forces && (figure.physics ? physicsBalanced(forces) : ClimbGenIK.usableBalance(forces));
+      const display=forces ? {...forces,beta:true,onHold:true,contacts:usable?forces.contacts:[]} : null;
       spatialView.update(route, step?.id, figure, display);
       drawLoadPanel(figure,forces,show);
       return;
@@ -246,7 +251,7 @@
     const candidate = await routeGenerator.generatePlayable(
       { grade: targetGrade, name: climbName, sequence: generatedCount, style: climbStyle },
       (variant) => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
-        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle,
+        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, numAlternatives: 6,
       }),
       { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3, onProgress: (attempt, total) => {
         $('board-status').textContent = `Checking route ${attempt} of ${total}`;
@@ -315,16 +320,82 @@
     return li;
   }
   const posOf = (id) => holdMap.get(String(id));
-  function revealBeta() {
+  // Physics keyframes per plan (pose_physics.js). `?beta=legacy` keeps the
+  // earlier scripted stance for comparison.
+  const physicsKeyframes = new WeakMap();
+  const legacyBeta = new URLSearchParams(location.search).get('beta') === 'legacy' || !window.ClimbGenPosePhysics;
+  let poseSolve = null, betaRanking = null;
+  function cancelPoseSolve() { poseSolve?.abort(); poseSolve = null; }
+  function solveProgress(progress) {
+    $('beta-status').textContent = progress.phase === 'rank'
+      ? `COMPARING BETAS ${progress.alternative}/${progress.of}`
+      : `SOLVING BODY POSES ${Math.min(99, Math.round(100 * progress.done / Math.max(1, progress.total)))}%`;
+  }
+  function betaRow(step, i, keyframes) {
+    const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · dynamic' : '';
+    return sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}${dynamic}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand');
+  }
+  function plannerReport(result) {
+    const keyframes = physicsKeyframes.get(result);
+    const ranked = betaRanking?.ranked;
+    const physics = legacyBeta ? 'disabled (?beta=legacy): scripted stance, display-only force estimate' : keyframes ? {
+      model: 'static equilibrium per keyframe (release, catch, settled): hand forces inside each hold\'s pull cone and capped by its strength, toe friction, joint torque over capacity; no momentum',
+      holdData: holdMap.values().next().value?.profile?.source || 'unknown',
+      solveMs: betaRanking?.solveMs != null ? Math.round(betaRanking.solveMs) : null,
+      chosenPlannerRank: ranked ? ranked[activeBetaIndex]?.index + 1 : null,
+      dynamicMoves: keyframes.totals.dynamicMoves,
+      peakEffort: { ...keyframes.totals.peak, effort: Number(keyframes.totals.peak.effort.toFixed(2)) },
+      infeasibleKeyframes: keyframes.totals.infeasibleKeyframes,
+      maxForceResidualBW: Number(keyframes.totals.maxForceResidual.toFixed(3)),
+      alternatives: ranked?.map((r, i) => ({ shownAs: i + 1, plannerRank: r.index + 1, score: Number(r.score.toFixed(1)), catchEffort: Number(r.catchEffort.toFixed(1)),
+        peakEffort: Number(r.peak.toFixed(1)), infeasibleCatches: r.infeasible, unbalancedCatches: r.dynamic, plannerCost: Number(r.plannerCost.toFixed(1)) })),
+    } : 'not solved yet';
+    return JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', physical: legacyBeta ? 'unverified; no force, friction, grip, collision, or fall simulation' : 'static equilibrium with hold cones; no dynamics, collisions or falls' }, physics, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
+  }
+  function alternativeLabel() {
+    if (betaAlternatives.length < 2) return 'One beta found';
+    const effort = betaRanking?.ranked?.[activeBetaIndex];
+    return `Beta ${activeBetaIndex + 1} / ${betaAlternatives.length}${effort ? ` · effort ${effort.catchEffort.toFixed(0)}` : ''} · next`;
+  }
+  function showBeta() {
+    const keyframes = physicsKeyframes.get(betaResult);
+    $('playback-alternative').disabled = betaAlternatives.length < 2;
+    $('playback-alternative').textContent = alternativeLabel();
+    currentProblem.betaSteps = betaResult.steps;
+    $('move-count').textContent = betaResult.steps.length;
+    $('sequence-list').replaceChildren(...betaResult.steps.map((step, i) => betaRow(step, i, keyframes)));
+    $('planner-diagnostics').textContent = plannerReport(betaResult);
+    $('planner-debug').hidden = false;
+    $('playback-controls').hidden = false;
+  }
+  // Solve one plan's keyframes in the background (for an alternative beta).
+  async function ensureKeyframes(plan, stale) {
+    if (legacyBeta || physicsKeyframes.has(plan)) return true;
+    poseSolve = new AbortController();
+    const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
+    const solved = await ClimbGenPosePhysics.solveAsync(plan, anchors, { signal: poseSolve.signal, onProgress: (p) => solveProgress({ phase: 'solve', ...p }) });
+    poseSolve = null;
+    if (!solved || stale()) return false;
+    physicsKeyframes.set(plan, solved);
+    return true;
+  }
+  async function revealBeta() {
     if (!currentProblem) return;
+    if (poseSolve) { cancelPoseSolve(); return; } // the button cancels a running pose solve
     cancelAnimationFrame(betaFrame);
     const button = $('beta-button');
     button.disabled = true;
     button.textContent = 'Planning contacts…';
     $('beta-status').textContent = 'SEARCHING CONTACT STATES';
     const revision = holdProfileRevision, problem = currentProblem;
-    Promise.resolve(problem.betaPlan || ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style })).then((result) => {
-      if (revision !== holdProfileRevision || problem !== currentProblem) return;
+    const stale = () => revision !== holdProfileRevision || problem !== currentProblem;
+    try {
+      // The physics pass compares several betas; plan a wider set if needed.
+      let result = problem.betaPlan;
+      if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
+        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
+      }
+      if (stale()) return;
       if (!result.ok) {
         button.disabled = false;
         button.textContent = 'Try beta search again';
@@ -332,17 +403,34 @@
         $('beta-note').textContent = result.reason;
         return;
       }
-      betaResult = result;
-      betaAlternatives = result.alternatives || [result];
+      problem.betaPlan = result;
+      let alternatives = result.alternatives || [result];
+      betaRanking = null;
+      if (!legacyBeta) {
+        const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
+        poseSolve = new AbortController();
+        button.disabled = false;
+        button.textContent = 'Cancel pose solve';
+        $('beta-status').textContent = 'SOLVING BODY POSES';
+        const startedAt = performance.now();
+        const solved = await ClimbGenPosePhysics.solveBestAsync(alternatives, anchors, { signal: poseSolve.signal, maxAlternatives: 6, onProgress: solveProgress });
+        poseSolve = null;
+        if (stale()) return;
+        if (!solved) {
+          button.disabled = false;
+          button.textContent = 'Reveal beta';
+          $('beta-status').textContent = 'POSE SOLVE CANCELLED';
+          return;
+        }
+        betaRanking = { ...solved, solveMs: performance.now() - startedAt };
+        // Show the betas in physics order; the winner's keyframes are solved.
+        alternatives = solved.ranked.map((r) => alternatives[r.index]);
+        physicsKeyframes.set(alternatives[0], solved.keyframes);
+      }
+      betaResult = alternatives[0];
+      betaAlternatives = alternatives;
       activeBetaIndex = 0;
-      $('playback-alternative').disabled = betaAlternatives.length < 2;
-      $('playback-alternative').textContent = betaAlternatives.length > 1 ? `Beta 1 / ${betaAlternatives.length} · next` : 'One beta found';
-      currentProblem.betaSteps = result.steps;
-      $('move-count').textContent = result.steps.length;
-      $('sequence-list').replaceChildren(...result.steps.map((step, i) => sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand')));
-      $('planner-diagnostics').textContent = JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', stability: 'heuristic estimate only', physical: 'unverified; no force, friction, grip, collision, or fall simulation' }, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, supportPolygonApproximation: result.initialPose.diagnostics.supportHull, approximateStabilityCost: result.diagnostics.maxEstimatedStabilityCost, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
-      $('planner-debug').hidden = false;
-      $('playback-controls').hidden = false;
+      showBeta();
       button.disabled = false;
       button.textContent = 'Replay beta';
       if (!$('tb2-view').hidden) playBeta(0);
@@ -350,13 +438,14 @@
         betaPaused = true;
         $('playback-toggle').textContent = 'Play';
       }
-    }).catch((error) => {
-      if (revision !== holdProfileRevision || problem !== currentProblem) return;
+    } catch (error) {
+      poseSolve = null;
+      if (stale()) return;
       console.error('ClimbGen beta playback failed', error);
       button.disabled = false;
       button.textContent = 'Replay beta';
       $('beta-status').textContent = 'Playback unavailable';
-    });
+    }
   }
   let betaTimeline = null;
   const timelines = new WeakMap();
@@ -393,7 +482,8 @@
     if (!resume || !betaTimeline) {
       if (!timelines.has(betaResult)) {
         const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-        timelines.set(betaResult, ClimbGenAnimation.create(betaResult, anchors));
+        timelines.set(betaResult, ClimbGenAnimation.create(betaResult, anchors,
+          legacyBeta ? { legacy: true } : { keyframes: physicsKeyframes.get(betaResult) }));
       }
       betaTimeline = timelines.get(betaResult);
       betaClock.reset(betaTimeline.segments[startIndex]?.start || 0);
@@ -432,15 +522,20 @@
     }
   });
   $('playback-replay').addEventListener('click', () => playBeta(0));
-  $('playback-alternative').addEventListener('click', () => {
-    if (betaAlternatives.length < 2) return;
-    activeBetaIndex = (activeBetaIndex + 1) % betaAlternatives.length;
-    betaResult = betaAlternatives[activeBetaIndex];
-    currentProblem.betaPlan = betaResult;
-    currentProblem.betaSteps = betaResult.steps;
-    $('playback-alternative').textContent = `Beta ${activeBetaIndex + 1} / ${betaAlternatives.length} · next`;
-    $('move-count').textContent = betaResult.steps.length;
-    $('sequence-list').replaceChildren(...betaResult.steps.map((step, i) => sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand')));
+  $('playback-alternative').addEventListener('click', async () => {
+    if (betaAlternatives.length < 2 || poseSolve) return;
+    const index = (activeBetaIndex + 1) % betaAlternatives.length, plan = betaAlternatives[index];
+    const revision = holdProfileRevision, problem = currentProblem;
+    const stale = () => revision !== holdProfileRevision || problem !== currentProblem;
+    if (!physicsKeyframes.has(plan) && !legacyBeta) {
+      cancelAnimationFrame(betaFrame);
+      betaPaused = true;
+      $('playback-alternative').disabled = true;
+      if (!(await ensureKeyframes(plan, stale))) { $('playback-alternative').disabled = false; return; }
+    }
+    activeBetaIndex = index;
+    betaResult = plan;
+    showBeta();
     playBeta(0);
   });
   $('planner-debug').addEventListener('toggle', () => {
@@ -449,6 +544,7 @@
   function makeProblem() {
     const button = $('generate-button');
     if (generating) return;
+    cancelPoseSolve();
     if (!dataset) { showLoadError(); return; }
     generating = true;
     button.disabled = true;
@@ -472,6 +568,9 @@
         generating = false;
         button.disabled = false;
         button.querySelector('span:nth-child(2)').textContent = 'Generate problem';
+        const pending = afterGeneration;
+        afterGeneration = null;
+        pending?.();
       }
     }, 40);
   }
@@ -485,13 +584,35 @@
 
   function initHoldProfiles() {
     const storageKey = 'climbgen-reviewed-hold-directions-v1';
+    const Vectors = window.ClimbGenHoldVectors;
     let annotations = {};
+    let vectors = null;
     let status = '';
     try {
       const stored = localStorage.getItem(storageKey);
       if (stored) annotations = ClimbGenHoldProfiles.parseAnnotations(JSON.parse(stored));
     } catch (_) { status = 'Saved directions were unavailable; using original estimates.'; }
-    ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations);
+    const vectorsDisabled = () => { try { return localStorage.getItem(Vectors.DISABLED_KEY) === '1'; } catch (_) { return false; } };
+    // Force vectors: a copy saved by an earlier import or local load, else a
+    // bundled copy if one ships. The local file (fetched below) replaces both.
+    if (Vectors && !vectorsDisabled()) {
+      try {
+        const stored = localStorage.getItem(Vectors.STORAGE_KEY);
+        if (stored) vectors = Vectors.fromStorage(stored, holdMap);
+      } catch (_) { vectors = null; }
+      if (!vectors && Vectors.bundled()) {
+        try { vectors = Vectors.normalize(Vectors.bundled(), holdMap, 'vectors-bundled'); } catch (_) { vectors = null; }
+      }
+    }
+    const applyHoldData = () => ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations, vectors);
+    const sourceName = { 'vectors-local': 'local file', 'vectors-imported': 'imported file', 'vectors-bundled': 'bundled' };
+    const vectorStatus = () => vectors
+      ? `Force vectors: ${vectors.counts?.holds ?? Object.keys(vectors.byId).length} holds (${vectors.counts?.hand ?? '?'} hand / ${vectors.counts?.foot ?? '?'} foot) · ${sourceName[vectors.source] || vectors.source}.`
+      : 'No force vectors loaded; using screenshot direction estimates.';
+    const saveVectors = () => {
+      try { localStorage.setItem(Vectors.STORAGE_KEY, Vectors.toStorage(vectors)); localStorage.removeItem(Vectors.DISABLED_KEY); return true; } catch (_) { return false; }
+    };
+    applyHoldData();
     const select = $('hold-profile-select');
     for (const hold of holdMap.values()) {
       const option = document.createElement('option');
@@ -506,7 +627,10 @@
       crop.style.backgroundImage = `url("${atlas}")`;
       crop.style.backgroundPosition = `${-(profile.atlasIndex % 16) * 64}px ${-Math.floor(profile.atlasIndex / 16) * 64}px`;
       crop.setAttribute('aria-label', `Screenshot crop of hold #${hold.id}`);
-      $('hold-profile-info').textContent = `${profile.material} · ${profile.unknown ? 'direction unresolved' : profile.verified ? 'reviewed direction' : 'low-confidence direction estimate'}. No measured grip strength.`;
+      const compass = (v) => ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'][Math.round(((Math.atan2(v.x, v.y) * 180 / Math.PI + 360) % 360) / 22.5) % 16];
+      $('hold-profile-info').textContent = profile.source?.startsWith('vectors')
+        ? `${profile.material} · ${profile.kind === 'foot' ? 'foothold' : `${profile.gripType}, pull ${compass(profile.pull)}${profile.pull2 ? ` or ${compass(profile.pull2)}` : ''} ±${profile.toleranceDeg}°, relative strength ${profile.strength == null ? 'n/a' : profile.strength.toFixed(2)}`} (${profile.verified ? 'your tagged label' : 'guess'}).`
+        : `${profile.material} · ${profile.unknown ? 'direction unresolved' : profile.verified ? 'reviewed direction' : 'low-confidence direction estimate'}. No measured grip strength.`;
       const difficulty = hold.difficulty;
       const tiers = ['Easy','Intermediate','Advanced','Hard'];
       if (difficulty) $('hold-profile-info').textContent += ` Shape ${difficulty.shape}. Hand tier: ${difficulty.handTier == null ? 'unknown' : tiers[difficulty.handTier] + ' (chart-derived)'}.` ;
@@ -514,6 +638,7 @@
     };
     const refresh = () => {
       holdProfileRevision++;
+      cancelPoseSolve();
       cancelAnimationFrame(betaFrame);
       betaResult = null; betaAlternatives = []; currentPose = null;
       if (currentProblem) {
@@ -539,11 +664,19 @@
         if (file.size > 2000000) throw new Error('Direction JSON is too large.');
         const document = JSON.parse(await file.text());
         if (generating) throw new Error('Wait for generation to finish before importing directions.');
-        annotations = ClimbGenHoldProfiles.parseAnnotations(document);
-        ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations);
-        let saved = true;
-        try { localStorage.setItem(storageKey, JSON.stringify({ layout_id: 10, reviewed_annotations: annotations })); } catch (_) { saved = false; }
-        $('hold-profile-status').textContent = `Imported ${Object.keys(annotations).length} annotations${saved ? '.' : ' for this session; browser storage unavailable.'}`;
+        if (Vectors?.isVectorDocument(document)) {
+          // A force-vector file (local/hold_vectors/tb2_mirror_force_vectors.json).
+          vectors = Vectors.normalize(document, holdMap, 'vectors-imported');
+          applyHoldData();
+          const saved = saveVectors();
+          $('hold-profile-status').textContent = `Imported force vectors. ${vectorStatus()}${saved ? '' : ' Saved for this session only; browser storage unavailable.'}`;
+        } else {
+          annotations = ClimbGenHoldProfiles.parseAnnotations(document);
+          applyHoldData();
+          let saved = true;
+          try { localStorage.setItem(storageKey, JSON.stringify({ layout_id: 10, reviewed_annotations: annotations })); } catch (_) { saved = false; }
+          $('hold-profile-status').textContent = `Imported ${Object.keys(annotations).length} annotations${saved ? '.' : ' for this session; browser storage unavailable.'}`;
+        }
         refresh();
       } catch (error) { $('hold-profile-status').textContent = error.message; }
       event.target.value = '';
@@ -552,12 +685,40 @@
       if (generating) return;
       annotations = {};
       try { localStorage.removeItem(storageKey); } catch (_) {}
-      ClimbGenHoldProfiles.apply(holdMap);
-      $('hold-profile-status').textContent = 'Using original screenshot estimates.';
+      applyHoldData();
+      $('hold-profile-status').textContent = `Removed reviewed annotations. ${vectorStatus()}`;
       refresh();
     });
-    $('hold-profile-status').textContent = status || `498 mapped holds · ${Object.keys(annotations).length} annotations applied.`;
+    $('hold-vectors-forget')?.addEventListener('click', () => {
+      if (generating) return;
+      vectors = null;
+      try { localStorage.removeItem(Vectors.STORAGE_KEY); localStorage.setItem(Vectors.DISABLED_KEY, '1'); } catch (_) {}
+      applyHoldData();
+      $('hold-profile-status').textContent = 'Force vectors removed; the local file will not auto-load until you import vectors again.';
+      refresh();
+    });
+    $('hold-profile-status').textContent = status || `498 mapped holds · ${Object.keys(annotations).length} annotations applied. ${vectorStatus()}`;
     preview();
+    // On this machine, pick up the git-ignored local vector file. Elsewhere
+    // (GitHub Pages, file://) fetchLocal resolves to null without a request.
+    if (Vectors && !vectorsDisabled()) {
+      Vectors.fetchLocal().then((doc) => {
+        if (!doc) return;
+        let loaded;
+        try { loaded = Vectors.normalize(doc, holdMap, 'vectors-local'); }
+        catch (error) { $('hold-profile-status').textContent = `Local force vectors ignored: ${error.message}`; return; }
+        // Already applied from the saved copy: nothing to replan.
+        if (vectors && Vectors.toStorage(vectors) === Vectors.toStorage(loaded)) return;
+        const install = () => {
+          vectors = loaded;
+          applyHoldData();
+          saveVectors();
+          $('hold-profile-status').textContent = `${Object.keys(annotations).length} annotations applied. ${vectorStatus()}`;
+          refresh();
+        };
+        if (generating) afterGeneration = install; else install();
+      });
+    }
   }
 
   function initPhotoBuilder() {

@@ -10,8 +10,6 @@
     upperLeg: 19, lowerLeg: 18,
     torsoLength: 19, shoulderWidth: 13, hipWidth: 10,
     headRadius: 3.2,
-    elbowMinDeg: 38, elbowMaxDeg: 148,
-    kneeMinDeg: 42, kneeMaxDeg: 145,
     torsoAngleLimit: 0.48, hipAngleLimit: 0.40,
     pelvisTorsoAngleLimit: 0.18,
     palmLength: 1.5, fingerLength: 1.58, footLength: 3.4,
@@ -40,6 +38,20 @@
     knee:[57,156,38,180], ankle:[-24,28,-55,42],
     spine:[0,28,0,46], neck:[0,18,0,45],
     fingerMCP:[0,71,0,90], fingerPIP:[0,92,0,108], fingerDIP:[0,65,0,80],
+    // Forearm rotation from thumb-up neutral: + supination (palm toward the
+    // biceps side), − pronation. Measured only by the physics pose solver.
+    forearmRoll:[-60,70,-85,90],
+  });
+  // Segment masses as fractions of body weight; they sum to 1.
+  const SEGMENT_MASSES = Object.freeze({ pelvis:.14, trunk:.36, head:.08, thigh:.10, shank:.06, upperArm:.03, forearm:.02 });
+  // Rough joint torque capacities in body-weight·inches (1 BW·in ≈ 17 N·m for
+  // a 70 kg climber). They normalise effort; they are not measured strengths.
+  const JOINT_CAPACITY = Object.freeze({ elbow:4, shoulder:5.5, spine:11, hip:11, knee:12, ankle:7 });
+  // How far a hand may pull a hold out from the wall relative to its in-plane
+  // pull, and the palm's tilt into the wall (radians) by grip type.
+  const GRIP = Object.freeze({
+    edge:{outward:1.0,tilt:[.35,.85]}, jug:{outward:2.5,tilt:[.6,1.2]}, pinch:{outward:1.2,tilt:[.15,.7]},
+    sloper:{outward:.5,tilt:[0,.45]}, pocket:{outward:1.2,tilt:[.3,.9]}, foot:{outward:.6,tilt:[.3,.9]},
   });
   const FOOT_BELOW_HEAD = 5; // inches of clearance to any part of the shoe
   const PLANNING_HEADROOM = 11; // room for the pelvis to hang and toes to lift
@@ -91,11 +103,13 @@
   }
   const distance = (a, b) => Math.hypot(b.x - a.x, b.y - a.y, (b.z || 0) - (a.z || 0));
   function shoeAt(toe, torso, body, side) {
-    const { swingSide, swing } = torso.space || {};
+    const { swingSide, swing, shoePitch } = torso.space || {};
     // A planted shoe retains its orientation as the pelvis moves. Rotate
     // the shoe during the swing, with a fixed toe and heel at either end.
+    // The physics pose solver sets each shoe's pitch (heel off the wall).
     const roll = side * (0.22 + (side === swingSide ? 0.12 * swing : 0));
-    const pitch = 0.44 + (side === swingSide ? 0.27 * swing : 0);
+    const basePitch = shoePitch?.[side < 0 ? 'left' : 'right'] ?? 0.44;
+    const pitch = basePitch + (side === swingSide ? 0.27 * swing : 0);
     const cosRoll = Math.cos(roll), sinRoll = Math.sin(roll);
     const cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch);
     const offset = (along, up, normal) => {
@@ -163,6 +177,42 @@
     const elevation=Math.acos(clamp(vertical,-1,1))*DEG;
     return {elevation,extension,side:Math.asin(clamp(side*dot(thigh,right),-1,1))*DEG};
   }
+  // Forearm roll (deg) of a palm normal n: 0 thumb-up neutral, + supination
+  // (palm toward the flexion side), − pronation. With a straight arm the
+  // flexion side is opposite the elbow's bend direction. The medial side
+  // follows from handedness: the climber faces −z (the wall), so in board
+  // coordinates medial = −side·(forearm × flexion), side −1 left, +1 right.
+  function forearmRollDeg(shoulder, elbow, wrist, n, side, bendDirection) {
+    const forearm = unit(vector(elbow, wrist));
+    const perp = v => { const d = dot(v, forearm); return v.map((x, i) => x - d * forearm[i]); };
+    let flexion = perp(vector(elbow, shoulder));
+    if (Math.hypot(...flexion) < .05 * distance(elbow, shoulder)) flexion = perp((bendDirection || [0, 0, 1]).map(x => -x));
+    flexion = unit(flexion);
+    const medial = unit(cross(forearm, flexion)).map(x => -side * x);
+    const palm = perp(n);
+    return Math.atan2(dot(palm, flexion), dot(palm, medial)) * DEG;
+  }
+  // Palm normal of a relaxed, open hand for the current arm: thumb-up
+  // neutral (the forearm's medial side), blended toward the grip by `grip`.
+  function relaxedPalm(shoulder, elbow, wrist, closedNormal, grip, side, bendDirection, palmAxis) {
+    const forearm = unit(vector(elbow, wrist));
+    const perp = (v, axis) => { const d = dot(v, axis); return v.map((x, i) => x - d * axis[i]); };
+    let flexion = perp(vector(elbow, shoulder), forearm);
+    if (Math.hypot(...flexion) < .05 * distance(elbow, shoulder)) flexion = perp((bendDirection || [0, 0, 1]).map(x => -x), forearm);
+    const neutral = perp(unit(cross(forearm, unit(flexion))).map(x => -side * x), palmAxis);
+    const closed = perp(closedNormal, palmAxis);
+    if (Math.hypot(...neutral) < 1e-6 || Math.hypot(...closed) < 1e-6) return closedNormal;
+    const a = unit(neutral), b = unit(closed);
+    // Turn about the palm axis (the forearm's roll) at an even rate.
+    const angle = Math.atan2(dot(cross(a, b), palmAxis), dot(a, b)) * grip;
+    const turned = cross(palmAxis, a);
+    return unit(a.map((v, i) => v * Math.cos(angle) + turned[i] * Math.sin(angle)));
+  }
+  // Squared comfort excess (and a steep hard-limit term) for one joint angle.
+  function limitCost(type, value) {
+    const [min, max, hardMin, hardMax] = JOINT_LIMITS[type];
+    return (Math.max(0, min - value, value - max) / 25) ** 2 + 4 * (Math.max(0, hardMin - value, value - hardMax) / 10) ** 2;
+  }
   function twoBone(root, target, upper, lower, bendSide, outward = 0, knee = null, arm = null) {
     const dx = target.x - root.x, dy = target.y - root.y, dz = (target.z || 0) - (root.z || 0);
     const raw = Math.hypot(dx, dy, dz);
@@ -207,7 +257,8 @@
             phase=clamp(phase-clamp(slope*.04,-.10,.10),restPhase-1.25,restPhase+1.25);
           }
         }
-        return {...onCircle(phase),bendOffset:phase-restPhase};
+        return {...onCircle(phase),bendOffset:phase-restPhase,
+          bendDirection:sideAxis.map((v,i)=>v*Math.cos(phase)+upAxis[i]*Math.sin(phase))};
       }
       if(arm) {
         const center=addScaled(root,[ux,uy,uz],along);
@@ -218,20 +269,31 @@
           const tangent=sideAxis.map((value,i)=>value*Math.cos(angle)+upAxis[i]*Math.sin(angle));
           return addScaled(center,tangent,across);
         };
+        const prior=arm.prior??0;
         const loss=offset=>{
           const elbow=onCircle(offset);
           const clearance=armClearance(root,elbow,target,arm.body);
           const elbowIn=Math.max(0,-arm.side*dot(vector(root,elbow),arm.right)-2.5);
-          return 5.5*clearance.cost+.42*elbowIn**2+2*Math.max(0,1.3-elbow.z)**2+2.5*offset**2;
+          let wrist=0;
+          if(arm.frame) {
+            // Turn the elbow so the forearm and wrist can hold the grip.
+            const angle=restPhase+offset;
+            const bend=sideAxis.map((v,i)=>v*Math.cos(angle)+upAxis[i]*Math.sin(angle));
+            const n=arm.frame.grip<1 ? relaxedPalm(root,elbow,target,arm.frame.n,arm.frame.grip,arm.side,bend,arm.frame.u) : arm.frame.n;
+            wrist=3*(limitCost('forearmRoll',forearmRollDeg(root,elbow,target,n,arm.side,bend))
+              +limitCost('wrist',angleBetween(vector(elbow,target),arm.frame.u)));
+          }
+          return 5.5*clearance.cost+.42*elbowIn**2+2*Math.max(0,1.3-elbow.z)**2+2.5*(offset-prior)**2+wrist;
         };
-        let offset=arm.offset??0;
+        let offset=arm.offset??prior;
         if(arm.offset==null) {
           // Keep a neutral bend when clear. If an occluded grip needs a
           // different bend plane, choose the least conflicting local pose.
-          let best=loss(0);
+          let best=loss(offset);
           if(best>.03) {
-            for(const candidate of [-.5,.5,-1,1,-1.5,1.5,-2,2]) {
-              const score=loss(candidate);
+            const center=offset;
+            for(const step of [-.5,.5,-1,1,-1.5,1.5,-2,2]) {
+              const candidate=clamp(center+step,-2.2,2.2),score=loss(candidate);
               if(score<best) {best=score;offset=candidate;}
             }
             for(let i=0;i<4;i++) {
@@ -242,7 +304,9 @@
             }
           }
         }
-        return {...onCircle(offset),bendOffset:offset};
+        const angle=restPhase+offset;
+        return {...onCircle(offset),bendOffset:offset,
+          bendDirection:sideAxis.map((v,i)=>v*Math.cos(angle)+upAxis[i]*Math.sin(angle))};
       }
       // Rotate the bend plane out of the wall for the elbows, retaining
       // the path's selected left/right branch.
@@ -287,21 +351,111 @@
     }
     return inside ? 0 : minDistance;
   }
+  // The usable pull directions of a hand hold: one or two in-plane axes (board
+  // coordinates, the way the climber pulls the hold) and a half-angle. Force
+  // vectors supply their own tolerance; otherwise reviewed directions get 55°
+  // and screenshot estimates 80°. Shared by the planner and the pose solver.
+  function holdCone(profile) {
+    if (!profile || profile.unknown) return null;
+    const axes = [profile.pull, profile.pull2].filter(axis => axis && Math.hypot(axis.x || 0, axis.y || 0) > 1e-5)
+      .map(axis => { const n = Math.hypot(axis.x, axis.y); return { x: axis.x / n, y: axis.y / n }; });
+    if (!axes.length) return null;
+    return {
+      axes,
+      halfAngleDeg: Number.isFinite(profile.toleranceDeg) ? profile.toleranceDeg : profile.verified ? 55 : 80,
+      weight: profile.verified ? 1 : 0.08,
+      gripType: profile.gripType || null,
+      strength: Number.isFinite(profile.strength) ? profile.strength : null,
+      kind: profile.kind || null,
+    };
+  }
+  // Angle (radians) from an in-plane direction to the nearest cone axis.
+  function coneAngle(cone, dx, dy) {
+    const length = Math.hypot(dx, dy);
+    if (!cone || length < 1e-5) return 0;
+    let best = Math.PI;
+    for (const axis of cone.axes) best = Math.min(best, Math.acos(clamp((dx * axis.x + dy * axis.y) / length, -1, 1)));
+    return best;
+  }
   function directionPenalty(target, root) {
-    const profile = target.profile;
-    if (!profile || profile.unknown) return { cost: 0, weight: 0, mismatch: 0 };
-    const length = Math.hypot(root.x - target.x, root.y - target.y);
-    const norm = Math.hypot(profile.pull?.x || 0, profile.pull?.y || 0);
-    if (length < 1e-5 || norm < 1e-5) return { cost: 0, weight: 0, mismatch: 0 };
-    const alignment = Math.max(-1, Math.min(1, ((root.x - target.x) * profile.pull.x + (root.y - target.y) * profile.pull.y) / (length * norm)));
-    const weight = profile.verified ? 1 : 0.08;
-    // A hold can be useful from a broad cone of body positions; image shape
-    // does not identify a unique contact normal. Reviewed labels narrow this
-    // preference slightly, while remaining soft costs rather than constraints.
-    const angle = Math.acos(alignment);
-    const freeAngle = (profile.verified ? 55 : 80) * Math.PI / 180;
+    const cone = holdCone(target.profile);
+    if (!cone) return { cost: 0, weight: 0, mismatch: 0 };
+    if (Math.hypot(root.x - target.x, root.y - target.y) < 1e-5) return { cost: 0, weight: 0, mismatch: 0 };
+    // A hold can be useful from a broad cone of body positions; the hand pulls
+    // from the hold toward the shoulder. Soft cost, not a constraint.
+    const angle = coneAngle(cone, root.x - target.x, root.y - target.y);
+    const freeAngle = Math.min(179, cone.halfAngleDeg) * RAD;
     const mismatch = Math.max(0, angle - freeAngle) / (Math.PI - freeAngle);
-    return { cost: weight * mismatch * mismatch, weight, mismatch };
+    return { cost: cone.weight * mismatch * mismatch, weight: cone.weight, mismatch };
+  }
+  // Grip cost of hanging on a hand hold: weaker holds cost more, more so when
+  // the body sits outside the hold's pull cone. A hold tagged as a foothold
+  // can still be used as a hand, at a high cost.
+  function gripCost(target, mismatch) {
+    const profile = target.profile;
+    if (!profile || !(Number.isFinite(profile.strength) || profile.kind === 'foot')) return null;
+    if (profile.kind === 'foot') return 1 + 0.9 * (0.5 + 0.5 * mismatch);
+    return (1 - profile.strength) * (0.5 + 0.5 * mismatch);
+  }
+  // Hand orientation on a hold. The fingers point away from the pull (they
+  // hook the far side of the grip), turned toward the arm's approach within
+  // the hold's tolerance, and tilt into the wall by a grip-dependent angle.
+  // Returns the palm axis u (wrist→knuckles) and palm normal n (the side the
+  // palm and finger pads face), both in board coordinates.
+  function handFrame(contact, shoulder, profile, open = false) {
+    const approach = unit(vector(shoulder, contact));
+    const inPlaneLength = Math.hypot(approach[0], approach[1]);
+    const toward = inPlaneLength > 1e-4 ? [approach[0] / inPlaneLength, approach[1] / inPlaneLength] : [0, 1];
+    const cone = open ? null : holdCone(profile);
+    // Without a hold direction the fingers point up the wall (a hold pulled
+    // down, the most common grip). Following the arm's in-plane line instead
+    // would flip when the shoulder passes over the hand.
+    let fingers = [0, 1];
+    if (cone) {
+      let best = null;
+      for (const axis of cone.axes) {
+        const back = [-axis.x, -axis.y];
+        const angle = Math.atan2(back[0] * toward[1] - back[1] * toward[0], back[0] * toward[0] + back[1] * toward[1]);
+        if (!best || Math.abs(angle) < Math.abs(best.angle)) best = { back, angle };
+      }
+      // Rotate from −pull toward the approach, at most 75% of the tolerance.
+      // Fade the turn out as the approach nears the opposite direction, where
+      // its sign is ambiguous, so the hand never flips between frames.
+      const limit = 0.75 * Math.min(179, cone.halfAngleDeg) * RAD;
+      const fade = clamp((Math.PI - Math.abs(best.angle)) / (Math.PI / 3), 0, 1);
+      const turn = clamp(best.angle, -limit, limit) * fade * Math.min(1, inPlaneLength / 0.2);
+      const c = Math.cos(turn), s = Math.sin(turn);
+      fingers = [best.back[0] * c - best.back[1] * s, best.back[0] * s + best.back[1] * c];
+    }
+    const [low, high] = (GRIP[open ? 'pinch' : profile?.gripType] || GRIP.edge).tilt;
+    const along = fingers[0] * approach[0] + fingers[1] * approach[1], into = -approach[2];
+    // When the arm comes from beyond the fingertips (pressing a hold below
+    // the shoulder, a mantle), the palm turns over onto the hold: allow the
+    // tilt to grow toward fingers-into-the-wall, palm pressing along the pull.
+    const press = clamp(-along, 0, 1);
+    const beta = clamp(Math.atan2(into, along), low, high + (1.5 - high) * press);
+    const u = [fingers[0] * Math.cos(beta), fingers[1] * Math.cos(beta), -Math.sin(beta)];
+    const n = [-fingers[0] * Math.sin(beta), -fingers[1] * Math.sin(beta), -Math.cos(beta)];
+    return { u, n };
+  }
+  // Rotate unit vector a toward unit vector b by fraction t along the arc.
+  function slerp(a, b, t) {
+    const cosine = clamp(dot(a, b), -1, 1);
+    if (cosine > 0.9995) return unit(a.map((v, i) => v + (b[i] - v) * t));
+    let axis = cross(a, b);
+    if (Math.hypot(...axis) < 1e-6) axis = cross(a, Math.abs(a[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]);
+    axis = unit(axis);
+    const angle = Math.acos(cosine) * t, ortho = cross(axis, a);
+    return unit(a.map((v, i) => v * Math.cos(angle) + ortho[i] * Math.sin(angle)));
+  }
+  // Interpolate two hand frames (t = 0 gives a, 1 gives b), kept orthonormal.
+  function blendFrames(a, b, t) {
+    const u = slerp(a.u, b.u, t);
+    let n = a.n.map((v, i) => v + (b.n[i] - v) * t);
+    const along = dot(n, u);
+    n = n.map((v, i) => v - along * u[i]);
+    if (Math.hypot(...n) < 1e-6) n = b.n;
+    return { u, n: unit(n) };
   }
   // A torso search can examine hundreds of poses on exactly the same holds.
   // Resolve those contacts and their support polygon once per stance.
@@ -318,7 +472,7 @@
   }
   function scoreTorso(torso, geometry, previous, body, overhangDeg) {
     let reachSquared = 0, angleSquared = 0, maxReachViolation = 0, maxAngleViolation = 0;
-    let directionCost = 0, directionContacts = 0, reviewedContacts = 0, footDifficultyCost = 0, handDifficultyCost = 0;
+    let directionCost = 0, directionContacts = 0, reviewedContacts = 0, footDifficultyCost = 0, handDifficultyCost = 0, handGripCost = 0;
     let maxFootHeightViolation = 0;
     // Leave room for the hips to hang farther out in spatial playback.
     const headY=torso.y+(body.torsoLength+body.headRadius*1.65)*Math.cos(torso.theta);
@@ -329,11 +483,14 @@
       const d = distance(root, boneTarget);
       // Hand pull direction is from hold toward the shoulder. Foot force signs
       // cannot be inferred from these hand-grip screenshot annotations.
+      let grip = null;
       if (LIMBS[limb].kind === 'arm') {
         const direction = directionPenalty(target, root);
         directionCost += direction.cost;
         if (direction.weight) directionContacts++;
         if (direction.weight === 1) reviewedContacts++;
+        grip = gripCost(target, direction.mismatch);
+        if (grip != null) handGripCost += grip;
       }
       const reachViolation = segmentViolation(a, b, d);
       if (LIMBS[limb].kind === 'leg') {
@@ -343,18 +500,20 @@
         angleSquared+=.26*(Math.max(0,boneTarget.y-root.y-2)/9)**2;
       }
       const difficulty = target.difficulty;
-      if (LIMBS[limb].kind === 'arm' && Number.isInteger(difficulty?.handTier)) {
+      // Measured hold strength (force vectors) replaces the chart tier.
+      if (LIMBS[limb].kind === 'arm' && grip == null && Number.isInteger(difficulty?.handTier)) {
         handDifficultyCost += difficulty.handConfidence * (difficulty.handTier / 3) * (0.4 + 0.6 * Math.min(1, d / (a + b)));
       }
       const angle = jointAngleDeg(a, b, Math.max(1e-5, d));
-      const spec = LIMBS[limb];
-      const minAngle = spec.kind === 'arm' ? body.elbowMinDeg : body.kneeMinDeg;
-      const maxAngle = spec.kind === 'arm' ? body.elbowMaxDeg : body.kneeMaxDeg;
-      const angleViolation = Math.max(0, minAngle - angle, angle - maxAngle);
+      // One source of joint limits: hard range from JOINT_LIMITS, and a mild
+      // preference for the middle of the comfortable range.
+      const [comfortMin, comfortMax, hardMin, hardMax] = JOINT_LIMITS[LIMBS[limb].kind === 'arm' ? 'elbow' : 'knee'];
+      const angleViolation = Math.max(0, hardMin - angle, angle - hardMax);
+      const comfortMid = (comfortMin + comfortMax) / 2;
       maxReachViolation = Math.max(maxReachViolation, reachViolation);
       maxAngleViolation = Math.max(maxAngleViolation, angleViolation);
       reachSquared += reachViolation * reachViolation + 2.2 * Math.max(0, d / (a + b) - 0.78) ** 2;
-      angleSquared += angleViolation * angleViolation / 900 + 0.12 * ((angle - 95) / 95) ** 2;
+      angleSquared += angleViolation * angleViolation / 900 + 0.12 * ((angle - comfortMid) / 95) ** 2;
     }
     const com = { x: torso.x, y: torso.y + body.torsoLength * 0.48 };
     const hull = geometry.hull;
@@ -370,8 +529,8 @@
       + ((torso.hipTheta || 0) / body.hipAngleLimit) ** 2 * 0.1
       + ((torso.theta - (torso.hipTheta || 0)) / 0.7) ** 2 * 0.12;
     return {
-      cost: reachSquared * 12 + angleSquared * 4 + supportCost * 2.4 + effort * 0.12 + orientationCost + directionCost * 3 + footDifficultyCost * 0.35 + handDifficultyCost * 0.25 + maxFootHeightViolation ** 2 * 20,
-      maxReachViolation, maxAngleViolation, supportCost, directionCost, footDifficultyCost, handDifficultyCost, directionContacts, reviewedContacts, com, hull,
+      cost: reachSquared * 12 + angleSquared * 4 + supportCost * 2.4 + effort * 0.12 + orientationCost + directionCost * 2 + footDifficultyCost * 0.35 + handDifficultyCost * 0.25 + handGripCost * 0.25 + maxFootHeightViolation ** 2 * 20,
+      maxReachViolation, maxAngleViolation, supportCost, directionCost, footDifficultyCost, handDifficultyCost, handGripCost, directionContacts, reviewedContacts, com, hull,
       maxFootHeightViolation,
       reachable: maxReachViolation < 0.1,
       kinematic: maxReachViolation < 0.1 && maxAngleViolation < 0.1,
@@ -412,16 +571,17 @@
       if (contact && elbow) {
         const grip = motion?.movingLimb === side + 'Hand' ? clamp(motion.grip??1,0,1) : 1;
         const hand3d={...contact,z:pose.depth?.[side+'Hand']};
-        const wrist = twoBone({...elbow,z:pose.depth?.[side+'Elbow']},hand3d,body.lowerArm,body.palmLength,sign,-.72);
+        const frame=pose.handFrames?.[side+'Hand'];
+        const wrist = frame ? frame.wrist : twoBone({...elbow,z:pose.depth?.[side+'Elbow']},hand3d,body.lowerArm,body.palmLength,sign,-.72);
         pose.points[side + 'Wrist'] = {x:wrist.x,y:wrist.y};
         if (pose.depth) pose.depth[side + 'Wrist'] = wrist.z;
         const fingers = [];
         const width=pose.gripPatches?.[side+'Hand']?.width;
         const flexion=Array.from({length:5},(_,digit)=>digitAngles(digit,grip,width));
         if (!jointsOnly) {
-          const palm=unit(vector(wrist,hand3d));
-          const across=unit(Math.hypot(palm[0],palm[1])>.001?[-palm[1],palm[0],0]:[1,0,0]);
-          const inward=unit(cross(across,palm));
+          const palm=frame ? frame.u : unit(vector(wrist,hand3d));
+          const across=frame ? unit(cross(frame.n,frame.u)) : unit(Math.hypot(palm[0],palm[1])>.001?[-palm[1],palm[0],0]:[1,0,0]);
+          const inward=frame ? frame.n : unit(cross(across,palm));
           for (const [digit,angles] of flexion.entries()) {
             const spread=(digit-2)*(Math.min(.28,(width??3)/6)+(1-grip)*.12);
             const base=addScaled(addScaled(hand3d,palm,-.56),across,spread);
@@ -454,7 +614,7 @@
       }
     }
   }
-  function articulation(pose,headTilt,overhangDeg) {
+  function articulation(pose,headTilt,overhangDeg,skipFingers=false) {
     const angles={}, outside={};
     let comfort=0;
     const add=(name,type,value)=>{
@@ -471,8 +631,10 @@
     const down=up.map(x=>-x);
     const height=point=>point.y*Math.cos(overhangDeg*RAD)-(point.z||0)*Math.sin(overhangDeg*RAD);
     let footClearance=Infinity;
+    // Spine bend between pelvis and chest. Whole-trunk pitch is not a spine
+    // bend; the legacy stance still counts it so its numbers stay comparable.
     add('spine','spine', Math.hypot(pose.torso.theta-(pose.torso.hipTheta||0),
-      (pose.torso.space?.chestYaw||0)-(pose.torso.space?.hipYaw||0),pose.torso.space?.pitch||0)*DEG);
+      (pose.torso.space?.chestYaw||0)-(pose.torso.space?.hipYaw||0),pose.physics?0:pose.torso.space?.pitch||0)*DEG);
     add('neck','neck',Math.abs(headTilt)*DEG);
     for(const side of ['left','right']) {
       const sign=side==='left'?-1:1;
@@ -484,7 +646,9 @@
         add(name('ShoulderCross'),'shoulderCross',Math.asin(clamp(-sign*dot(chestRight,arm),-1,1))*DEG);
         add(name('Elbow'),'elbow',angleBetween(vector(elbow,shoulder),vector(elbow,wrist)));
         add(name('Wrist'),'wrist',angleBetween(vector(elbow,wrist),vector(wrist,hand)));
-        for(const [i,flexion] of pose.hands[side].flexion.entries()) {
+        const frame=pose.handFrames?.[name('Hand')];
+        if(frame) add(name('ForearmRoll'),'forearmRoll',forearmRollDeg(shoulder,elbow,wrist,frame.n,sign,pose.bendVectors?.[name('Hand')]));
+        if(!skipFingers) for(const [i,flexion] of pose.hands[side].flexion.entries()) {
           for(const [j,joint] of ['MCP','PIP','DIP'].entries()) {
             const jointName=i===0?'Thumb'+['CMC','MCP','IP'][j]:'Digit'+i+joint;
             add(name(jointName),'finger'+joint,flexion[j]);
@@ -505,8 +669,8 @@
     }
     return {angles,outside,comfort,footClearance,maxViolation:Math.max(0,...Object.values(outside))};
   }
-  function constrainTorso(torso, geometry, body, space, motion, overhangDeg, pitchAdjustments = 2) {
-    const constrained = clampTorsoArticulation({ ...torso, space }, body);
+  function constrainTorso(torso, geometry, body, space, motion, overhangDeg, pitchAdjustments = 2, physics = false) {
+    const constrained = clampTorsoArticulation({ ...torso, space }, body, physics);
     // Each planted hand or shoe defines a reach sphere for the pelvis.
     // Project in all three dimensions so an extended limb can draw the
     // hips in toward the wall as well as moving them up or across.
@@ -579,7 +743,8 @@
     }
     // Bias the pose toward usable knee flexion. The final reach pass can
     // relax this preference when contacts span an unusually long stance.
-    for (let iteration = 0; iteration < 9; iteration++) {
+    // The physics solver chooses the pelvis itself and only needs reach.
+    for (let iteration = 0; iteration < (physics ? 0 : 9); iteration++) {
       makeRoomForHands();
       for (const limit of limits) {
         if (limit.flexed) project(limit, limit.flexed, 0.5);
@@ -598,13 +763,13 @@
     // On a long reach the pelvis can be drawn closer to the board. Ease
     // the lean in response so the chest does not disappear into the panel.
     const minPitch = Math.asin(Math.max(-0.9, Math.min(0.24, (3.4 - depth) / body.torsoLength)));
-    if (pitchAdjustments && space.pitch < minPitch - 0.002) {
+    if (!physics && pitchAdjustments && space.pitch < minPitch - 0.002) {
       return constrainTorso(torso, geometry, body, { ...space, pitch: minPitch }, motion, overhangDeg, pitchAdjustments - 1);
     }
     constrained.space = { ...constrained.space, depth };
     return constrained;
   }
-  function clampTorsoArticulation(torso, body) {
+  function clampTorsoArticulation(torso, body, physics = false) {
     const theta = Math.max(-body.torsoAngleLimit, Math.min(body.torsoAngleLimit, torso.theta || 0));
     const hipLimit = Math.min(body.hipAngleLimit, body.pelvisTorsoAngleLimit ?? 0.18);
     const requestedHip = torso.hipTheta || 0;
@@ -616,6 +781,9 @@
     if (!space) return { ...torso, theta, hipTheta };
     const hipYaw=clamp(space.hipYaw||0,-.3,.3);
     const chestYaw=clamp(space.chestYaw||0,hipYaw-.25,hipYaw+.25);
+    // Pitch is the whole trunk's lean relative to the wall, not a spine bend:
+    // a body hanging plumb under a 40° overhang has pitch ≈ −0.70.
+    if (physics) return { ...torso, theta, hipTheta, space:{...space,hipYaw,chestYaw,pitch:clamp(space.pitch||0,-1.1,.3)} };
     const pitchLimit=Math.sqrt((JOINT_LIMITS.spine[3]*RAD)**2-(theta-hipTheta)**2-(chestYaw-hipYaw)**2);
     return { ...torso, theta, hipTheta, space:{...space,hipYaw,chestYaw,
       pitch:clamp(space.pitch||0,-Math.min(.72,pitchLimit),.24)} };
@@ -647,16 +815,300 @@
       total += mass;
     };
     // Approximate segment masses for a center-of-mass marker during playback.
-    add('pelvis', 'pelvis', 0.14);
-    add('pelvis', 'neck', 0.36);
-    add('head', 'head', 0.08);
+    const m = SEGMENT_MASSES;
+    add('pelvis', 'pelvis', m.pelvis);
+    add('pelvis', 'neck', m.trunk);
+    add('head', 'head', m.head);
     for (const side of ['left', 'right']) {
-      add(side + 'Hip', side + 'Knee', 0.10);
-      add(side + 'Knee', side + 'Foot', 0.06);
-      add(side + 'Shoulder', side + 'Elbow', 0.03);
-      add(side + 'Elbow', side + 'Hand', 0.02);
+      add(side + 'Hip', side + 'Knee', m.thigh);
+      add(side + 'Knee', side + 'Foot', m.shank);
+      add(side + 'Shoulder', side + 'Elbow', m.upperArm);
+      add(side + 'Elbow', side + 'Hand', m.forearm);
     }
     return { x: center.x / total, y: center.y / total, z: center.z / total };
+  }
+  /* Lawson–Hanson nonnegative least squares on normal equations: minimise
+     ½xᵀGx − hᵀx subject to x ≥ 0. The passive set's Cholesky factor is grown
+     one row at a time and rebuilt only when a variable leaves. `warm` seeds
+     the passive set with a previous solution's support. */
+  function nonnegativeLeastSquares(G, h, n, warm = null) {
+    const x = new Float64Array(n), z = new Float64Array(n), passive = new Uint8Array(n);
+    const order = new Int32Array(n), L = new Float64Array(n * n), y = new Float64Array(n);
+    let m = 0;
+    const append = (k) => {
+      // New row of L for variable k: L[m,:m] solves L l = G[order, k].
+      for (let i = 0; i < m; i++) {
+        let sum = G[order[i] * n + k];
+        for (let q = 0; q < i; q++) sum -= L[i * n + q] * L[m * n + q];
+        L[m * n + i] = sum / L[i * n + i];
+      }
+      let diag = G[k * n + k];
+      for (let q = 0; q < m; q++) diag -= L[m * n + q] ** 2;
+      L[m * n + m] = Math.sqrt(Math.max(diag, 1e-12));
+      order[m++] = k;
+      passive[k] = 1;
+    };
+    const rebuild = () => {
+      const keep = [];
+      for (let i = 0; i < m; i++) if (passive[order[i]]) keep.push(order[i]);
+      m = 0;
+      for (const k of keep) { passive[k] = 0; append(k); }
+    };
+    const solveSubproblem = () => {
+      for (let i = 0; i < m; i++) { let sum = h[order[i]]; for (let q = 0; q < i; q++) sum -= L[i * n + q] * y[q]; y[i] = sum / L[i * n + i]; }
+      for (let i = m - 1; i >= 0; i--) { let sum = y[i]; for (let q = i + 1; q < m; q++) sum -= L[q * n + i] * y[q]; y[i] = sum / L[i * n + i]; }
+      for (let i = 0; i < m; i++) z[order[i]] = y[i];
+    };
+    const settle = () => {
+      // Step toward the subproblem solution until every passive value stays positive.
+      for (let guard = 0; guard < 3 * n; guard++) {
+        solveSubproblem();
+        let alpha = 1, blocked = false;
+        for (let i = 0; i < m; i++) {
+          const k = order[i];
+          if (z[k] <= 1e-12) { blocked = true; const step = x[k] / Math.max(1e-18, x[k] - z[k]); if (step < alpha) alpha = step; }
+        }
+        if (!blocked) { for (let i = 0; i < m; i++) x[order[i]] = z[order[i]]; return; }
+        let removed = false;
+        for (let i = 0; i < m; i++) {
+          const k = order[i];
+          x[k] += alpha * (z[k] - x[k]);
+          if (x[k] <= 1e-12) { x[k] = 0; passive[k] = 0; removed = true; }
+        }
+        if (removed) rebuild();
+      }
+    };
+    if (warm) {
+      for (let k = 0; k < n; k++) if (warm[k] > 0) { x[k] = warm[k]; append(k); }
+      if (m) settle();
+    }
+    for (let iteration = 0; iteration < 3 * n; iteration++) {
+      let best = -1, bestValue = 1e-10;
+      for (let i = 0; i < n; i++) {
+        if (passive[i]) continue;
+        let w = h[i];
+        for (let q = 0; q < m; q++) w -= G[i * n + order[q]] * x[order[q]];
+        if (w > bestValue) { bestValue = w; best = i; }
+      }
+      if (best < 0) break;
+      append(best);
+      settle();
+    }
+    return x;
+  }
+  /* Static contact forces with joint effort, for the physics pose solver.
+
+     Solves for nonnegative ray coefficients c (each ray a unit force direction
+     on the climber at one contact) minimising
+        14400·|equilibrium residual|²           (force; torque about the CoM /28)
+      + Σ_joints (torque · axis / capacity)²     (elbow, knee, ankle: hinge axis;
+                                                 shoulder, hip, spine: all three)
+      + Σ_hands (|F| / fSoft)² + Σ_feet .05|F|² + Σ_contacts (|M| / Mcap)²
+     Hand rays exist only inside the hold's pull cone (both directions of a
+     dual-use hold) and may pull out from the wall up to the grip's ratio; a
+     hand's total is capped by its strength. Torques use the contact forces
+     plus the weight of the segments beyond each joint, with the pelvis as root.
+     Units: body weight (BW) and inches. */
+  function contactEffort(pose, options = {}) {
+    if (!pose?.depth || !pose.points?.pelvis) return null;
+    const overhangDeg = options.overhangDeg ?? 40, wallAngle = overhangDeg * RAD;
+    const gravity = [0, -Math.cos(wallAngle), Math.sin(wallAngle)];
+    const P = key => pose.points[key] ? [pose.points[key].x, pose.points[key].y, pose.depth[key] ?? 0] : null;
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+    const com = spatialCenterOfMass(pose.points, pose.depth);
+    const center = [com.x, com.y, com.z];
+    const unloaded = new Set([options.unloaded, pose.motion?.airborne ? pose.motion.movingLimb : null, ...(pose.freeLimbs || [])].filter(Boolean));
+    const m = SEGMENT_MASSES;
+    const segment = (a, b, mass) => (P(a) && P(b) ? { at: mid(P(a), P(b)), mass } : null);
+    // Segments beyond each joint (pelvis is the root).
+    const arm = side => [segment(side + 'Shoulder', side + 'Elbow', m.upperArm), segment(side + 'Elbow', side + 'Hand', m.forearm)];
+    const leg = side => [segment(side + 'Hip', side + 'Knee', m.thigh), segment(side + 'Knee', side + 'Foot', m.shank)];
+    const hingeOf = (a, b, c, limb) => {
+      const axis = cross(sub(P(b), P(a)), sub(P(c), P(b)));
+      const span = Math.hypot(...sub(P(c), P(a)));
+      if (Math.hypot(...axis) > 1e-3 * span * span) return unit(axis);
+      const bend = pose.bendVectors?.[limb];
+      return bend ? unit(cross(sub(P(c), P(a)), bend)) : null;
+    };
+    const joints = [];
+    for (const side of ['left', 'right']) {
+      const hand = side + 'Hand', foot = side + 'Foot';
+      if (P(side + 'Elbow') && P(side + 'Wrist')) {
+        joints.push({ name: side + 'Elbow', type: 'elbow', at: P(side + 'Elbow'), contacts: [hand], segments: [arm(side)[1]],
+          axes: [hingeOf(side + 'Shoulder', side + 'Elbow', side + 'Wrist', hand)].filter(Boolean) });
+        joints.push({ name: side + 'Shoulder', type: 'shoulder', at: P(side + 'Shoulder'), contacts: [hand], segments: arm(side) });
+      }
+      if (P(side + 'Knee') && P(side + 'Ankle')) {
+        joints.push({ name: side + 'Hip', type: 'hip', at: P(side + 'Hip'), contacts: [foot], segments: leg(side) });
+        joints.push({ name: side + 'Knee', type: 'knee', at: P(side + 'Knee'), contacts: [foot], segments: [leg(side)[1]],
+          axes: [hingeOf(side + 'Hip', side + 'Knee', side + 'Ankle', foot)].filter(Boolean) });
+        const shin = sub(P(side + 'Knee'), P(side + 'Ankle')), sole = P(side + 'Heel') ? sub(P(foot), P(side + 'Heel')) : null;
+        const ankleAxis = sole && Math.hypot(...cross(shin, sole)) > 1e-6 ? unit(cross(shin, sole)) : null;
+        if (ankleAxis) joints.push({ name: side + 'Ankle', type: 'ankle', at: P(side + 'Ankle'), contacts: [foot], segments: [], axes: [ankleAxis] });
+      }
+    }
+    joints.push({ name: 'spine', type: 'spine', at: P('pelvis'), contacts: ['leftHand', 'rightHand'],
+      segments: [segment('pelvis', 'neck', m.trunk), segment('head', 'head', m.head), ...arm('left'), ...arm('right')] });
+    for (const joint of joints) joint.segments = joint.segments.filter(Boolean);
+
+    // Rays per contact (force on the climber).
+    const contacts = [];
+    for (const [limb, spec] of Object.entries(LIMBS)) {
+      if (unloaded.has(limb) || !P(limb)) continue;
+      const origin = P(limb);
+      let rays, weight, cap = Infinity;
+      if (spec.kind === 'leg') {
+        // A toe on a foothold: support up the wall within a friction cone
+        // (μ ≈ 0.6), including toe tension that draws the foot toward the wall
+        // (−z) on an overhang, plus pushing or smearing against the board.
+        // (Straight up the wall lies inside the four friction-cone edges.)
+        rays = [[0, .86, .51], [0, .86, -.51], [.51, .86, 0], [-.51, .86, 0], [0, 0, 1], [0, -.30, 1]];
+        weight = 0.05;
+      } else {
+        const profile = pose.points[limb].profile;
+        let cone = holdCone(profile);
+        if (!cone) {
+          // No usable label: allow a wide cone around hold→shoulder.
+          const shoulder = P(limb.replace('Hand', 'Shoulder'));
+          const toward = unit([shoulder[0] - origin[0], shoulder[1] - origin[1], 0]);
+          cone = { axes: [{ x: toward[0], y: toward[1] }], halfAngleDeg: 120, strength: null, gripType: null };
+        }
+        const half = Math.min(170, cone.halfAngleDeg) * RAD * 0.95;
+        const outward = (GRIP[cone.gripType] || GRIP.edge).outward;
+        rays = [];
+        // The cone's two edge directions span its interior (half-angle < 90°).
+        for (const axis of cone.axes) for (const phi of [-half, half]) {
+          const c = Math.cos(phi), s = Math.sin(phi);
+          const pull = [axis.x * c - axis.y * s, axis.x * s + axis.y * c];
+          // The climber pulls the hold in-plane and out from the wall; the
+          // hold's reaction on the hand is the opposite.
+          for (const out of [0, outward]) rays.push([-pull[0], -pull[1], -out]);
+        }
+        const strength = Number.isFinite(cone.strength) ? cone.strength : 0.5;
+        const fSoft = 0.25 + 0.85 * strength;
+        weight = 1 / fSoft ** 2;
+        cap = profile?.kind === 'foot' ? 0.3 : 0.6 + 0.9 * strength;
+      }
+      // A hand or toe also resists a little twisting (finger/wrist and toe
+      // friction moments), which keeps matched two-point stances from being
+      // knife-edges. Costed as (moment / capacity)²; capacity in BW·in.
+      const momentCapacity = spec.kind === 'leg' ? 0.8 : 0.6;
+      contacts.push({ limb, origin, rays: rays.map(unit), weight, cap, momentCapacity, momentWeight: 1 / momentCapacity ** 2 });
+    }
+    // In-plane couples: they resist the "barn door" roll about a line of contacts.
+    const COUPLES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
+    // Assemble rows: 6 equilibrium + joint torque components (column-major).
+    const EQ = 120, TORQUE_SCALE = 28;
+    const count = contacts.reduce((n, contact) => n + contact.rays.length + COUPLES.length, 0);
+    const jointAxes = [];
+    for (const joint of joints) {
+      let gravityTorque = [0, 0, 0];
+      for (const seg of joint.segments) {
+        const t = cross(sub(seg.at, joint.at), gravity);
+        gravityTorque = [gravityTorque[0] + t[0] * seg.mass, gravityTorque[1] + t[1] * seg.mass, gravityTorque[2] + t[2] * seg.mass];
+      }
+      const scale = 1 / JOINT_CAPACITY[joint.type];
+      for (const axis of joint.axes || [[1, 0, 0], [0, 1, 0], [0, 0, 1]]) jointAxes.push({ joint, axis, scale, gravity: dot(gravityTorque, axis) });
+    }
+    const rows = 6 + jointAxes.length;
+    const A = new Float64Array(rows * count), rayOf = new Float64Array(count * 3), momentOf = new Float64Array(count * 3), owner = new Int32Array(count);
+    const target = new Float64Array(rows);
+    target[0] = -EQ * gravity[0]; target[1] = -EQ * gravity[1]; target[2] = -EQ * gravity[2];
+    jointAxes.forEach((row, i) => { target[6 + i] = -row.scale * row.gravity; });
+    let k = 0;
+    for (const [ci, contact] of contacts.entries()) {
+      const lever = sub(contact.origin, center);
+      // For a joint axis a and lever l from the joint to the contact, the
+      // torque component of ray r is a·(l×r) = r·(a×l).
+      const jointLevers = jointAxes.map(row => row.joint.contacts.includes(contact.limb)
+        ? cross(row.axis, sub(contact.origin, row.joint.at)).map(v => v * row.scale) : null);
+      for (const ray of contact.rays) {
+        const base = k * rows, moment = cross(lever, ray);
+        A[base] = EQ * ray[0]; A[base + 1] = EQ * ray[1]; A[base + 2] = EQ * ray[2];
+        A[base + 3] = EQ * moment[0] / TORQUE_SCALE; A[base + 4] = EQ * moment[1] / TORQUE_SCALE; A[base + 5] = EQ * moment[2] / TORQUE_SCALE;
+        for (let i = 0; i < jointAxes.length; i++) A[base + 6 + i] = jointLevers[i] ? dot(ray, jointLevers[i]) : 0;
+        rayOf[3 * k] = ray[0]; rayOf[3 * k + 1] = ray[1]; rayOf[3 * k + 2] = ray[2];
+        owner[k] = ci;
+        k++;
+      }
+      // Pure couples: no force, the same torque about the CoM and every joint
+      // between the contact and the pelvis.
+      for (const couple of COUPLES) {
+        const base = k * rows;
+        A[base + 3] = EQ * couple[0] / TORQUE_SCALE; A[base + 4] = EQ * couple[1] / TORQUE_SCALE; A[base + 5] = EQ * couple[2] / TORQUE_SCALE;
+        for (let i = 0; i < jointAxes.length; i++) A[base + 6 + i] = jointAxes[i].joint.contacts.includes(contact.limb) ? jointAxes[i].scale * dot(couple, jointAxes[i].axis) : 0;
+        momentOf[3 * k] = couple[0]; momentOf[3 * k + 1] = couple[1]; momentOf[3 * k + 2] = couple[2];
+        owner[k] = ci;
+        k++;
+      }
+    }
+    // Normal equations with the grip/foot load terms: G = AᵀA + Σ w RᵀR.
+    // Each contact's columns are nonzero only in the 6 balance rows and its
+    // own limb's joint rows, so only shared rows are summed.
+    const nc = contacts.length;
+    const contactRows = contacts.map(contact => Int32Array.from([0, 1, 2, 3, 4, 5, ...jointAxes.flatMap((row, i) => row.joint.contacts.includes(contact.limb) ? [6 + i] : [])]));
+    const sharedRows = [];
+    for (let i = 0; i < nc; i++) for (let j = 0; j < nc; j++) sharedRows.push(Int32Array.from(contactRows[i].filter(r => contactRows[j].includes(r))));
+    const G = new Float64Array(count * count), h = new Float64Array(count);
+    for (let a = 0; a < count; a++) {
+      let hv = 0;
+      const ownRows = contactRows[owner[a]], baseA = a * rows;
+      for (let q = 0; q < ownRows.length; q++) hv += A[baseA + ownRows[q]] * target[ownRows[q]];
+      h[a] = hv;
+      for (let b = a; b < count; b++) {
+        let g = 0;
+        const shared = sharedRows[owner[a] * nc + owner[b]], baseB = b * rows;
+        for (let q = 0; q < shared.length; q++) { const r = shared[q]; g += A[baseA + r] * A[baseB + r]; }
+        if (owner[a] === owner[b]) g += contacts[owner[a]].weight * (rayOf[3 * a] * rayOf[3 * b] + rayOf[3 * a + 1] * rayOf[3 * b + 1] + rayOf[3 * a + 2] * rayOf[3 * b + 2])
+          + contacts[owner[a]].momentWeight * (momentOf[3 * a] * momentOf[3 * b] + momentOf[3 * a + 1] * momentOf[3 * b + 1] + momentOf[3 * a + 2] * momentOf[3 * b + 2]);
+        if (a === b) g += 1e-9;
+        G[a * count + b] = g; G[b * count + a] = g;
+      }
+    }
+    const coefficient = nonnegativeLeastSquares(G, h, count, options.warm && options.warm.length === count ? options.warm : null);
+    const residual = new Float64Array(rows);
+    for (let r = 0; r < rows; r++) residual[r] = -target[r];
+    const contactForce = new Float64Array(contacts.length * 3), contactMoment = new Float64Array(contacts.length * 3);
+    for (let c = 0; c < count; c++) {
+      const value = coefficient[c];
+      if (!value) continue;
+      for (let r = 0; r < rows; r++) residual[r] += value * A[c * rows + r];
+      for (let i = 0; i < 3; i++) {
+        contactForce[3 * owner[c] + i] += value * rayOf[3 * c + i];
+        contactMoment[3 * owner[c] + i] += value * momentOf[3 * c + i];
+      }
+    }
+    const jointRows = jointAxes.map(row => ({ joint: row.joint.name }));
+    const forceResidual = Math.hypot(residual[0], residual[1], residual[2]) / EQ;
+    const torqueResidual = Math.hypot(residual[3], residual[4], residual[5]) / EQ * TORQUE_SCALE;
+    let jointEffort = 0, peak = { joint: null, load: 0 };
+    const jointLoads = {};
+    for (const [i, row] of jointRows.entries()) {
+      const load = residual[6 + i] ** 2;
+      jointEffort += load;
+      jointLoads[row.joint] = (jointLoads[row.joint] || 0) + load;
+    }
+    for (const [joint, load] of Object.entries(jointLoads)) {
+      jointLoads[joint] = Math.sqrt(load);
+      if (jointLoads[joint] > peak.load) peak = { joint, load: jointLoads[joint] };
+    }
+    let gripEffort = 0;
+    const out = contacts.map((contact, i) => {
+      const f = [contactForce[3 * i], contactForce[3 * i + 1], contactForce[3 * i + 2]];
+      const magnitude = Math.hypot(...f);
+      const moment = Math.hypot(contactMoment[3 * i], contactMoment[3 * i + 1], contactMoment[3 * i + 2]);
+      gripEffort += contact.weight * magnitude ** 2 + contact.momentWeight * moment ** 2;
+      return { limb: contact.limb, origin: { x: contact.origin[0], y: contact.origin[1], z: contact.origin[2] },
+        force: { x: f[0], y: f[1], z: f[2] }, magnitude, moment, momentShare: moment / contact.momentCapacity, cap: contact.cap, capacityShare: Number.isFinite(contact.cap) ? magnitude / contact.cap : null };
+    });
+    let equilibrium = 0;
+    for (let r = 0; r < 6; r++) equilibrium += residual[r] ** 2;
+    return {
+      center: com, gravity: { x: gravity[0], y: gravity[1], z: gravity[2] }, contacts: out,
+      forceResidual, torqueResidual, jointLoads, peakJoint: peak, jointEffort, gripEffort,
+      effort: jointEffort + gripEffort, objective: equilibrium + jointEffort + gripEffort, coefficients: coefficient,
+    };
   }
   function supportForces(pose, overhangDeg = 40, previousContacts = null, scenario) {
     const center = pose.diagnostics.centerOfMass;
@@ -810,10 +1262,15 @@
     const body = { ...DEFAULT_BODY, ...(options.body || {}) };
     const motion = options.motion;
     const requestedTorso = torso;
+    const physics = Boolean(options.physics && options.space);
     const geometry = contactGeometry(contacts, placements, motion?.airborne ? motion.movingLimb : null,Boolean(options.space));
-    if (options.space) torso = constrainTorso(torso, geometry, body, options.space, motion, options.overhangDeg ?? 40);
+    if (options.space) torso = constrainTorso(torso, geometry, body, options.space, motion, options.overhangDeg ?? 40, 2, physics);
     else torso = clampTorsoArticulation(torso, body);
-    const diagnostics = scoreTorso(torso, geometry, null, body, options.overhangDeg ?? 40);
+    // The physics solver scores poses itself; skip the planner's torso score.
+    const diagnostics = physics
+      ? { maxReachViolation: 0, maxFootHeightViolation: 0, maxAngleViolation: 0, supportCost: 0, cost: 0, directionCost: 0,
+        footDifficultyCost: 0, handDifficultyCost: 0, handGripCost: 0, directionContacts: 0, reviewedContacts: 0, reachable: true, kinematic: true, com: null, hull: [] }
+      : scoreTorso(torso, geometry, null, body, options.overhangDeg ?? 40);
     const pose = {
       torso,
       points: {
@@ -832,6 +1289,7 @@
         holdDirectionCost: diagnostics.directionCost,
         footDifficultyCost: diagnostics.footDifficultyCost,
         handDifficultyCost: diagnostics.handDifficultyCost,
+        handGripCost: diagnostics.handGripCost,
         directionContacts: diagnostics.directionContacts,
         reviewedDirectionContacts: diagnostics.reviewedContacts,
         reachable: diagnostics.reachable,
@@ -841,6 +1299,7 @@
       },
     };
     if (torso.space) pose.depth = { pelvis: torso.space.depth };
+    if (physics) { pose.physics = true; pose.handFrames = {}; pose.bendVectors = {}; }
     const setPoint = (key, point) => {
       pose.points[key] = { x: point.x, y: point.y };
       if (pose.depth) pose.depth[key] = point.z || 0;
@@ -864,11 +1323,44 @@
     let maxSegmentResidual = 0;
     for (const limb of Object.keys(LIMBS)) {
       const id = contacts[limb];
+      if (id == null && physics) {
+        // A limb off the wall (feet cut loose, campusing) hangs along gravity.
+        const wallAngle = (options.overhangDeg ?? 40) * RAD, down = [0, -Math.cos(wallAngle), Math.sin(wallAngle)];
+        const root = rootFor(limb, torso, body), arm = LIMBS[limb].kind === 'arm';
+        const joint = addScaled(root, down, arm ? body.upperArm : body.upperLeg);
+        const end = addScaled(joint, down, arm ? body.lowerArm + body.palmLength : body.lowerLeg + body.footLength * 0.6);
+        setPoint(limb.replace('Hand', 'Elbow').replace('Foot', 'Knee'), joint);
+        setPoint(limb, end);
+        if (arm) pose.handFrames[limb] = { u: down, n: [0, 0, -1], grip: 0, wrist: addScaled(joint, down, body.lowerArm) };
+        pose.freeLimbs = [...(pose.freeLimbs || []), limb];
+        pose.bendOffsets ??= {};
+        pose.bendOffsets[limb] = options.bendOffsets?.[limb] ?? 0;
+        continue;
+      }
       if (id == null) { pose.points[limb] = rootFor(limb, torso, body); continue; }
       const point=lookup(placements,id);
       const endpoint=options.space?contactAnchor(limb,point):point;
-      const root = rootFor(limb, torso, body), [a, b] = lengths(limb, body, endpoint, motion);
-      const boneEndpoint = limbTarget(limb, endpoint, torso, body);
+      const root = rootFor(limb, torso, body);
+      let [a, b] = lengths(limb, body, endpoint, motion);
+      let boneEndpoint = limbTarget(limb, endpoint, torso, body);
+      let frame = null;
+      if (physics && LIMBS[limb].kind === 'arm') {
+        // The arm reaches the wrist; the hand's orientation on the hold sets
+        // where the wrist sits relative to the grip.
+        const hand = { x: endpoint.x, y: endpoint.y, z: endpoint.z || 0 };
+        // A moving hand crossfades between the grips on its old and new holds
+        // and opens toward the arm's line while it travels.
+        const reach = endpoint.reachProfiles;
+        frame = reach ? blendFrames(handFrame(hand, root, reach[0]), handFrame(hand, root, reach[1]), reach[2])
+          : handFrame(hand, root, endpoint.profile);
+        // An opening hand's palm axis eases toward the arm's line; its palm
+        // normal relaxes toward neutral once the elbow is placed (below).
+        const grip = motion?.movingLimb === limb ? clamp(motion.grip ?? 1, 0, 1) : 1;
+        if (grip < 1) frame = { u: blendFrames(handFrame(hand, root, null, true), frame, grip).u, n: frame.n, closedU: frame.u, grip };
+        else frame = { ...frame, grip: 1 };
+        [a, b] = [body.upperArm, body.lowerArm];
+        boneEndpoint = addScaled(hand, frame.u, -body.palmLength);
+      }
       const bendSide = LIMBS[limb].kind === 'arm' ? -LIMBS[limb].side : LIMBS[limb].side;
       const jointKey = limb.replace('Hand', 'Elbow').replace('Foot', 'Knee');
       const previousJoint = options.previousPose?.points?.[jointKey];
@@ -881,8 +1373,17 @@
           upY:Math.cos((options.overhangDeg??40)*RAD),upZ:Math.sin((options.overhangDeg??40)*RAD),offset:options.bendOffsets?.[limb]}
         : null;
       const arm=torso.space && kind==='arm'
-        ? {side,yaw:torso.space.chestYaw,right:chestRight,body:upperBody,offset:options.bendOffsets?.[limb]}:null;
-      const primary = twoBone(root, boneEndpoint, a, b, bendSide, outward, knee, arm);
+        ? {side,yaw:torso.space.chestYaw,right:chestRight,body:upperBody,offset:options.bendOffsets?.[limb],
+          prior:options.bendPriors?.[limb],frame}:null;
+      let primary = twoBone(root, boneEndpoint, a, b, bendSide, outward, knee, arm);
+      if (frame && frame.grip < 1) {
+        // An open hand continues the forearm rather than the shoulder→hand
+        // line: re-aim the palm along elbow→hand and place the arm again.
+        const hand = { x: endpoint.x, y: endpoint.y, z: endpoint.z || 0 };
+        frame = { ...frame, u: slerp(unit(vector(primary, hand)), frame.closedU, frame.grip) };
+        boneEndpoint = addScaled(hand, frame.u, -body.palmLength);
+        primary = twoBone(root, boneEndpoint, a, b, bendSide, outward, knee, arm ? { ...arm, offset: primary.bendOffset } : arm);
+      }
       const candidates = [primary, knee || arm ? primary : twoBone(root, boneEndpoint, a, b, -bendSide, outward)];
       const jointScore = (joint, index) => {
         const continuity = previousJoint ? Math.hypot(joint.x - previousJoint.x, joint.y - previousJoint.y) / (a + b) : 0;
@@ -896,6 +1397,11 @@
       if(knee || arm) {
         pose.bendOffsets??={};
         pose.bendOffsets[limb]=joint.bendOffset;
+        if (physics) pose.bendVectors[limb] = joint.bendDirection;
+      }
+      if (frame) {
+        const n = frame.grip < 1 ? relaxedPalm(root, joint, boneEndpoint, frame.n, frame.grip, LIMBS[limb].side, joint.bendDirection, frame.u) : frame.n;
+        pose.handFrames[limb] = { u: frame.u, n, grip: frame.grip, wrist: boneEndpoint };
       }
       if(arm) {
         const clearance=armClearance(root,joint,boneEndpoint,upperBody);
@@ -917,7 +1423,7 @@
     }
     pose.diagnostics.maxSegmentResidual = maxSegmentResidual;
     extremities(pose, body, motion, options.jointsOnly);
-    const joints=articulation(pose,tilt,options.overhangDeg??40);
+    const joints=articulation(pose,tilt,options.overhangDeg??40,Boolean(options.jointsOnly && physics));
     pose.diagnostics.jointAnglesDeg=joints.angles;
     pose.diagnostics.jointViolationsDeg=joints.outside;
     pose.diagnostics.articulationCost=joints.comfort;
@@ -940,5 +1446,5 @@
     }
     return out;
   }
-  return { DEFAULT_BODY, LIMBS, JOINT_LIMITS, FOOT_BELOW_HEAD, solve, poseAt, interpolate, lookup, contactAnchor, segmentViolation, convexHull, outsideHullDistance, directionPenalty, supportForces, usableBalance, forceRanges };
+  return { DEFAULT_BODY, LIMBS, JOINT_LIMITS, FOOT_BELOW_HEAD, solve, poseAt, interpolate, lookup, contactAnchor, segmentViolation, convexHull, outsideHullDistance, holdCone, coneAngle, directionPenalty, gripCost, handFrame, blendFrames, contactEffort, spatialCenterOfMass, SEGMENT_MASSES, JOINT_CAPACITY, GRIP, supportForces, usableBalance, forceRanges };
 });

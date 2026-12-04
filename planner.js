@@ -102,19 +102,32 @@
     const contactPoses = new Map();
     state.remaining = heuristic(state);
     let beam = [state], expanded = 0, invalidTransitions = 0, bestPartial = state;
+    // Goals reached so far. With alternativeDepthSlack > 0 the search keeps
+    // going for that many more depths to collect distinct sequences (they may
+    // be a move or two longer), e.g. for a physics pass to choose between.
+    const depthSlack = Math.max(0, options.alternativeDepthSlack ?? 0);
+    const wanted = Math.max(1, options.numAlternatives ?? 3);
+    const collected = [];
+    let firstGoalDepth = null;
+    const finish = () => {
+      collected.sort((a, b) => a.g - b.g);
+      const alternatives = [], signatures = new Set();
+      for (const goal of collected) {
+        const signature = goal.path.map((step) => `${step.limb}:${step.id}`).join('|');
+        if (signatures.has(signature)) continue;
+        signatures.add(signature);
+        alternatives.push(result(goal, initialPose, expanded, true, { invalidTransitions, elapsedMs: Date.now() - startedAt }));
+        if (alternatives.length >= wanted) break;
+      }
+      return { ...alternatives[0], alternatives };
+    };
     for (let depth = 0; depth <= maxDepth; depth++) {
       const goals = beam.filter(atFinish);
       if (goals.length) {
-        goals.sort((a, b) => a.g - b.g);
-        const alternatives = [], signatures = new Set();
-        for (const goal of goals) {
-          const signature = goal.path.map((step) => `${step.limb}:${step.id}`).join('|');
-          if (signatures.has(signature)) continue;
-          signatures.add(signature);
-          alternatives.push(result(goal, initialPose, expanded, true, { invalidTransitions, elapsedMs: Date.now() - startedAt }));
-          if (alternatives.length >= Math.max(1, options.numAlternatives ?? 3)) break;
-        }
-        return { ...alternatives[0], alternatives };
+        collected.push(...goals);
+        firstGoalDepth ??= depth;
+        beam = beam.filter(s => !atFinish(s));
+        if (depth - firstGoalDepth >= depthSlack || !beam.length) return finish();
       }
       if (depth === maxDepth || expanded >= maxExpanded) break;
       const nextBeam = new Map();
@@ -195,7 +208,7 @@
             const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty;
             const next = {
               contacts, initialContacts: current.initialContacts, visited, pose, depth: depth + 1,
-              g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + weights.stability * diag.stabilityCost + (diag.holdDirectionCost || 0) * 0.6 + (diag.footDifficultyCost || 0) * 0.15 + (diag.handDifficultyCost || 0) * 0.1 + repeatsLimb + movementQualityPenalty,
+              g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + weights.stability * diag.stabilityCost + (diag.holdDirectionCost || 0) * 0.5 + (diag.footDifficultyCost || 0) * 0.15 + (diag.handDifficultyCost || 0) * 0.1 + (diag.handGripCost || 0) * 0.15 + repeatsLimb + movementQualityPenalty,
               path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement, releaseSupportDistance: releaseDistance, movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag }],
             };
             const key = keyOf(next), previousCost = seen.get(key);
@@ -210,6 +223,7 @@
       beam = [...nextBeam.values()].sort((a, b) => Number(atFinish(b)) - Number(atFinish(a)) || rank(a) - rank(b)).slice(0, beamWidth);
       if (!beam.length) break;
     }
+    if (collected.length) return finish();
     return { ok: false, reason: `No contact sequence found within ${expanded} evaluated states.`, expanded, invalidTransitions, elapsedMs: Date.now() - startedAt, partial: { visited: bestPartial.visited.size, required: required.length } };
   }
   function result(state, initialPose, expanded, ok, searchStats) {
