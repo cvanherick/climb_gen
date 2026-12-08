@@ -175,6 +175,12 @@
     const sourceSignatures = new Set([...data.routes, ...(data.generated || [])].filter(r => Array.isArray(r.holds)).map(r => signature(r.holds)));
     const seen = new Set(), recentHands = [];
     const salt = options.salt ?? `${Date.now()}-${Math.random()}`;
+    // A named climb ignores the session salt and history: the same name, grade and
+    // style give the same climb in any session (for the same data and code).
+    const nameKey = (name) => String(name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const seedText = ({ named, name, grade, style, sequence }) => named
+      ? `named-v1|${nameKey(name)}|${grade}|${style}|${sequence}`
+      : `${salt}|${name}|${grade}|${style}|${sequence}`;
     const weightedPick = (items, weight, rng) => {
       const weights = items.map((item) => Math.max(0.0001, weight(item)));
       let n = rng() * weights.reduce((a, b) => a + b, 0);
@@ -198,8 +204,8 @@
       if (style === 'static' && rng() < 0.65) return phrases[Math.floor(rng() * 2)];
       return phrases[Math.floor(rng() * phrases.length)];
     }
-    function generate({ grade = 'any', name = '', sequence = 0, style = 'any', movementIntent } = {}) {
-      const seed = hash(`${salt}|${name}|${grade}|${style}|${sequence}`);
+    function generate({ grade = 'any', name = '', sequence = 0, style = 'any', movementIntent, named = false } = {}) {
+      const seed = hash(seedText({ named, name, grade, style, sequence }));
       const rng = randomFrom(seed);
       const chosenGrade = grade === 'any' ? grades[Math.floor(rng() * grades.length)] : grade;
       const templates = routesByGrade.get(chosenGrade) || [];
@@ -264,11 +270,11 @@
         const generatedHolds = style === 'dynamic' ? compactDynoHolds(holds, placements) : holds;
         if (!generatedHolds) continue;
         const key = signature(generatedHolds);
-        if (sourceSignatures.has(key) || seen.has(key) || rankedSignatures.has(key) || !assess(generatedHolds, placements).ok) continue;
+        if (sourceSignatures.has(key) || (!named && seen.has(key)) || rankedSignatures.has(key) || !assess(generatedHolds, placements).ok) continue;
         rankedSignatures.add(key);
         const evaluation = evaluator?.score(generatedHolds, placements, chosenGrade) || null;
         const middleIds = generatedHolds.filter(([, r]) => r === roles.hand).map(([id]) => id);
-        const repeat = Math.max(0, ...recentHands.map(last => middleIds.filter(id => last.has(id)).length / middleIds.length));
+        const repeat = named ? 0 : Math.max(0, ...recentHands.map(last => middleIds.filter(id => last.has(id)).length / middleIds.length));
         const fit = movementFit(handLine(generatedHolds, placements), phrase);
         const setterScore = (evaluation?.rankScore ?? 0) + 0.65 * fit - 0.4 * repeat;
         ranked.push({ holds: generatedHolds, grade: chosenGrade, source: { grade: chosenGrade, style, movementIntent: phrase, templateId: template.id, templateKind: template.templateKind || 'community', quality: Number(template.quality || 0), gradeConditioned: true }, changed, signature: key, generatedOnDemand: true, evaluation, setterScore });
@@ -287,12 +293,13 @@
     async function generatePlayable(request, validate, config = {}) {
       const checks = config.maxChecks ?? 6;
       const style = request.style || 'any';
-      const rng = randomFrom(hash(`${salt}|${request.name}|${request.grade}|${style}|${request.sequence}|phrase`));
+      const named = Boolean(request.named);
+      const rng = randomFrom(hash(`${seedText({ named, name: request.name, grade: named ? (request.grade || 'any') : request.grade, style, sequence: named ? 0 : request.sequence })}|phrase`));
       const movementIntent = choosePhrase(style, rng);
       const grade = !request.grade || request.grade === 'any' ? grades[Math.floor(rng() * grades.length)] : request.grade;
       let best = null, playableCount = 0;
       for (let attempt = 0; attempt < checks; attempt++) {
-        const candidate = generate({ ...request, grade, movementIntent, sequence: Number(request.sequence || 0) * checks + attempt });
+        const candidate = generate({ ...request, grade, movementIntent, sequence: named ? attempt : Number(request.sequence || 0) * checks + attempt });
         config.onProgress?.(attempt + 1, checks);
         const betaPlan = await validate(candidate, attempt);
         if (betaPlan?.ok) {

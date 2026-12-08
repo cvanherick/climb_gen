@@ -249,7 +249,7 @@
     const typedName = $('climb-name').value.trim();
     const climbName = typedName || `Climb ${String(generatedCount + 1).padStart(2, '0')}`;
     const candidate = await routeGenerator.generatePlayable(
-      { grade: targetGrade, name: climbName, sequence: generatedCount, style: climbStyle },
+      { grade: targetGrade, name: climbName, sequence: generatedCount, style: climbStyle, named: Boolean(typedName) },
       (variant) => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
         maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, numAlternatives: 6,
       }),
