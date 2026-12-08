@@ -7,6 +7,9 @@
     plastic: './assets/tb2-12x12-mirror-plastic.png',
   };
   const board = { left: -68, right: 68, bottom: 0, top: 144, x: 20, y: 13.26, width: 560, height: 593.48 };
+  const wallPreview = $('home-wall-preview');
+  wallPreview.style.setProperty('--wall-wood', `url("${boardAssets.wood}")`);
+  wallPreview.style.setProperty('--wall-plastic', `url("${boardAssets.plastic}")`);
   const holdMap = new Map();
   const holdGeometry = window.CLIMBGEN_HOLD_GEOMETRY;
   let spatialView;
@@ -39,6 +42,8 @@
   // The figure uses the same board coordinates as the solver and contact targets.
   avatar.setAttribute('transform', `translate(${origin.x} ${origin.y}) scale(${scaleX} ${-scaleY})`);
   svg.append(
+    svgEl('rect', { x: 8, y: 6, width: 584, height: 606, rx: 3, class: 'board-face' }),
+    svgEl('path', { d: 'M 8 208 H 592 M 8 412 H 592 M 203 6 V 612 M 397 6 V 612', class: 'board-seams' }),
     svgEl('image', { x: board.x, y: board.y, width: board.width, height: board.height, href: boardAssets.plastic, preserveAspectRatio: 'none' }),
     svgEl('image', { x: board.x, y: board.y, width: board.width, height: board.height, href: boardAssets.wood, preserveAspectRatio: 'none' }),
     boardLayer, activeRing, avatar, overlay,
@@ -315,13 +320,6 @@
     showTB2Step('result');
     drawBoard(problem, -1);
   }
-  function sequenceItem(number, id, label, role) {
-    const li = document.createElement('li');
-    const hold = holdMap.get(String(id));
-    li.dataset.holdId = id;
-    li.innerHTML = `<span class="step-number">${number == null ? '·' : String(number).padStart(2, '0')}</span><i class="step-dot ${role}"></i><span class="step-hold">${hold.label} <small>#${id}</small></span><span class="step-limb">${label}</span>`;
-    return li;
-  }
   const posOf = (id) => holdMap.get(String(id));
   // Physics keyframes per plan (pose_physics.js). `?beta=legacy` keeps the
   // earlier scripted stance for comparison.
@@ -336,12 +334,23 @@
   }
   function betaRow(step, i, keyframes) {
     const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · unbalanced catch' : '';
-    if (step.id == null) {
-      const li = document.createElement('li');
-      li.innerHTML = `<span class="step-number">${String(i + 1).padStart(2, '0')}</span><i class="step-dot foot"></i><span class="step-hold">flag <small>no hold</small></span><span class="step-limb">${step.label} · flag${dynamic}</span>`;
-      return li;
-    }
-    return sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}${dynamic}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand');
+    const row = document.createElement('li');
+    const button = document.createElement('button');
+    const hold = step.id == null ? null : holdMap.get(String(step.id));
+    const role = step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand';
+    if (hold) row.dataset.holdId = step.id;
+    button.type = 'button';
+    button.innerHTML = `<span class="step-number">${String(i + 1).padStart(2, '0')}</span><i class="step-dot ${role}" aria-hidden="true"></i><span class="step-hold">${hold?.label ?? 'flag'} <small>${hold ? `#${step.id}` : 'no hold'}</small></span><span class="step-limb">${step.label} · ${step.movementType}${dynamic}</span>`;
+    button.addEventListener('click', () => {
+      const segment = betaTimeline?.segments[i];
+      if (!segment) return;
+      const last = segment.frameTimes.length - 1;
+      const settled = Math.min(last - 1, Math.ceil(last * (segment.catch + (1 - segment.catch) * .7)));
+      seekBeta(segment.start + segment.frameTimes[settled]);
+    });
+    row.append(button);
+    if (step.movementType === 'hand match') row.classList.add('hand-match');
+    return row;
   }
   function plannerReport(result) {
     const keyframes = physicsKeyframes.get(result);
@@ -401,8 +410,9 @@
       // The physics pass compares several betas; plan a wider set if needed.
       let result = problem.betaPlan;
       if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
-        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: problem.source.cruxHolds,
+        const wider = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: problem.source.cruxHolds,
           numStartingStances: 2, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
+        if (wider.ok || !result?.ok) result = wider;
       }
       if (stale()) return;
       if (!result.ok) {
@@ -464,9 +474,13 @@
     const frame = betaTimeline.sample(elapsed);
     currentPose = frame.pose;
     const list = $('sequence-list'), rows = list.children, row = rows[frame.stepIndex];
-    if (frame.done || betaPlaybackIndex !== frame.stepIndex) rows[betaPlaybackIndex]?.classList.remove('active');
+    if (frame.done || betaPlaybackIndex !== frame.stepIndex) {
+      rows[betaPlaybackIndex]?.classList.remove('active');
+      rows[betaPlaybackIndex]?.firstElementChild.removeAttribute('aria-current');
+    }
     if (!frame.done && row && !row.classList.contains('active')) {
       row.classList.add('active');
+      row.firstElementChild.setAttribute('aria-current', 'step');
       const bounds = row.getBoundingClientRect(), viewport = list.getBoundingClientRect();
       if (bounds.bottom > viewport.bottom) list.scrollTop += Math.ceil(bounds.bottom - viewport.bottom);
       else if (bounds.top < viewport.top) list.scrollTop -= Math.ceil(viewport.top - bounds.top);
@@ -479,11 +493,12 @@
       if(!$('board-3d-canvas').hidden && $('board-3d-forces').checked) drawBoard(currentProblem,-1,frame.pose);
       betaClock.pause();
       $('playback-toggle').textContent = 'Replay';
-      $('beta-status').textContent = 'Finish matched';
+      $('beta-status').textContent = 'Finish controlled';
       return;
     }
     const step = betaResult.steps[frame.stepIndex];
-    const message = `${frame.stepIndex + 1}/${betaResult.steps.length} · ${step.label} · ${frame.phase}`;
+    const action = step.movementType === 'hand match' ? 'Match' : step.label;
+    const message = `${frame.stepIndex + 1}/${betaResult.steps.length} · ${action} · ${frame.phase}`;
     const status = $('beta-status');
     if (status.textContent !== message) status.textContent = message;
   }
@@ -510,14 +525,16 @@
     };
     betaFrame = requestAnimationFrame(tick);
   }
-  playbackPosition.addEventListener('input', () => {
+  function seekBeta(elapsed, fromSlider = false) {
     if (!betaTimeline || !betaResult) return;
     cancelAnimationFrame(betaFrame);
     betaPaused = true;
     $('playback-toggle').textContent = 'Play';
-    const elapsed = Number(playbackPosition.value) / 1000 * betaTimeline.duration;
     betaClock.reset(elapsed);
-    showBetaFrame(elapsed, true);
+    showBetaFrame(elapsed, fromSlider);
+  }
+  playbackPosition.addEventListener('input', () => {
+    if (betaTimeline) seekBeta(Number(playbackPosition.value) / 1000 * betaTimeline.duration, true);
   });
   $('playback-toggle').addEventListener('click', () => {
     if (!betaResult?.ok) return;
@@ -581,7 +598,8 @@
         $('tb2-generation-status').textContent = '';
       } catch (error) {
         console.error('ClimbGen route generation failed', error);
-        $('tb2-generation-status').textContent = 'No suitable climb found. Try again or change the style or grade.';
+        $('tb2-generation-status').textContent = error.code === 'NO_PLAYABLE_CLIMB' && $('style-select').value === 'match'
+          ? error.message : 'No suitable climb found. Try again or change the style or grade.';
       } finally {
         generating = false;
         button.disabled = false;
@@ -621,7 +639,10 @@
         try { vectors = Vectors.normalize(Vectors.bundled(), holdMap, 'vectors-bundled'); } catch (_) { vectors = null; }
       }
     }
-    const applyHoldData = () => ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations, vectors);
+    const applyHoldData = () => {
+      ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations, vectors);
+      for (const hold of holdMap.values()) hold.gripPatch = ClimbGenBoard3D.gripPatch(hold, holdGeometry?.holds?.[hold.id]);
+    };
     const sourceName = { 'vectors-local': 'local file', 'vectors-imported': 'imported file', 'vectors-bundled': 'bundled' };
     const vectorStatus = () => vectors
       ? `Force vectors: ${vectors.counts?.holds ?? Object.keys(vectors.byId).length} holds (${vectors.counts?.hand ?? '?'} hand / ${vectors.counts?.foot ?? '?'} foot) · ${sourceName[vectors.source] || vectors.source}.`

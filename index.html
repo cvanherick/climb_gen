@@ -3,27 +3,34 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#111b1d" />
+    <meta name="theme-color" content="#1b1c17" />
     <title>ClimbGen — TB2 problem generator</title>
+    <script>
+      if (location.pathname.endsWith('/index.shell.html')) location.replace('./index.html' + location.search + location.hash);
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./styles.css?v=4cf341389772" />
+    <link rel="stylesheet" href="./styles.css?v=43b0e052af7b" />
   </head>
   <body>
     <div class="app-shell">
       <header class="topbar">
-        <a class="brand" id="brand-home" href="#" aria-label="ClimbGen home"><span class="brand-mark"><i></i><i></i><i></i></span><span>climb<span>gen</span></span></a>
+        <a class="brand" id="brand-home" href="#" aria-label="ClimbGen home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Climb<span>Gen</span></span></a>
         <div class="board-tag" id="context-tag" hidden></div>
       </header>
 
       <main class="page">
         <section id="home-screen" class="home-screen" aria-labelledby="home-title">
-          <div class="home-intro"><h1 id="home-title">Where are you<br /><em>climbing?</em></h1></div>
-          <div class="home-options">
-            <button id="home-tb2" class="home-choice" type="button"><span class="home-choice-detail">40° · Mirror</span><strong>Tension Board 2</strong><small>Generate a problem by grade and style, then watch the beta.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
-            <button id="home-analysis" class="home-choice analysis-entry" type="button"><span class="home-choice-detail">40° · Mirror</span><strong>TB2 Climb Analysis</strong><small>Upload a climbing video to analyze your movement, estimated forces, center of mass, and technique.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+          <div class="home-intro">
+            <p class="wall-spec">Tension Board 2 <span>Mirror · 40°</span></p>
+            <h1 id="home-title">Find your<br /><em>next problem.</em></h1>
+            <div class="home-options">
+              <button id="home-tb2" class="home-choice" type="button"><strong>Set a climb</strong><small>Pick a grade and style, then watch the beta.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+              <button id="home-analysis" class="home-choice analysis-entry" type="button"><strong>Review your beta</strong><small>Analyze contacts and movement from a climbing video.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+            </div>
           </div>
+          <div id="home-wall-preview" class="home-wall-preview" aria-hidden="true"></div>
         </section>
 
         <section id="tb2-view" class="app-view" hidden>
@@ -33,7 +40,7 @@
           </nav>
           <div id="tb2-setup" class="tb2-setup">
             <form id="tb2-settings" class="tb2-step" aria-labelledby="tb2-settings-title">
-              <h1 id="tb2-settings-title">Choose style and grade</h1>
+              <h1 id="tb2-settings-title">Set a climb</h1>
               <div class="tb2-settings-fields">
                 <label>Style <select id="style-select" aria-describedby="style-description"></select></label>
                 <label>Grade <select id="grade-select"><option value="any">Any</option><option>V0</option><option>V1</option><option>V2</option><option>V3</option><option>V4</option><option selected>V5</option><option>V6</option><option>V7</option><option>V8</option><option>V9</option><option>V10</option><option>V11</option></select></label>
@@ -98,11 +105,13 @@
           </div>
 
           <aside class="result-card">
+            <div class="result-summary">
             <div class="result-top"><h2 id="route-title" tabindex="-1">Your climb</h2><span class="angle-chip" id="route-grade"></span></div>
             <p class="result-copy" id="route-copy"></p>
             <button id="beta-button" class="beta-button" type="button">Reveal beta</button>
+            </div>
             <div id="beta-details" hidden>
-            <div class="sequence-heading"><p class="eyebrow">SUGGESTED BETA</p><span id="beta-status" role="status"></span></div>
+            <div class="sequence-heading"><p class="eyebrow">Suggested beta</p><span id="beta-status" role="status"></span></div>
             <div id="playback-controls" class="playback-controls" hidden>
               <button id="playback-toggle" type="button">Pause</button>
               <button id="playback-replay" type="button">Replay</button>
@@ -265,7 +274,7 @@
       </main>
     </div>
     <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-vectors.js?v=406372583389"></script><script src="./data/tb2-hold-geometry.js?v=363739a5346e"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-route-evaluator.js?v=7f83a2e0d51f"></script><script src="./data/tb2-transformer-pool.js?v=770bec8bfbff"></script>
-    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=7cb61c56a10d"></script><script src="./ik.js?v=d575558d692a"></script><script src="./pose_physics.js?v=d5e38c3aab47"></script><script src="./animation.js?v=a367dedf0687"></script><script src="./board_3d.js?v=45cba8efc678"></script><script src="./planner.js?v=1b1d980bac67"></script>
+    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=68f1a65555cb"></script><script src="./ik.js?v=8a6012f04bfb"></script><script src="./pose_physics.js?v=14903d399b13"></script><script src="./animation.js?v=a367dedf0687"></script><script src="./board_3d.js?v=3f584bc1af18"></script><script src="./planner.js?v=2fde5f4119bd"></script>
     <script src="./analysis/video_player.js?v=c27b3d8016c0"></script>
     <script src="./analysis/calibration.js?v=87257e00af90"></script>
     <script src="./analysis/analysis_model.js?v=58cb832e38be"></script>
@@ -275,6 +284,6 @@
     <script src="./analysis/move_review.js?v=dfb0f5a4de21"></script>
     <script src="./analysis/pose_tracker.js?v=2b65e037d6ef"></script>
     <script src="./analysis/analysis_ui.js?v=daea31631205"></script>
-    <script src="./app.js?v=69875bbc0ded"></script>
+    <script src="./app.js?v=b95201093ee6"></script>
   </body>
 </html>

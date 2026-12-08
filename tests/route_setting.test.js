@@ -175,7 +175,7 @@ test('forerunning rewards a controlled setup and finish and accounts for unused 
     > score(handSteps([16, 24, 17, 42], 18), {}, 'sustained').arc);
 });
 
-test('the static Transformer pool covers every grade and style at multiple lengths', () => {
+test('the static Transformer pool covers every grade and seed style at multiple lengths', () => {
   require('../data/tb2-transformer-pool');
   const pool = globalThis.CLIMBGEN_TRANSFORMER_POOL;
   const context = { window: {} };
@@ -184,7 +184,8 @@ test('the static Transformer pool covers every grade and style at multiple lengt
   const ids = new Set(data.placements.map(hold => hold.id));
   const lengths = new Set();
   assert.equal(pool.angle, 40);
-  for (let grade = 0; grade <= 11; grade++) for (const style of Object.keys(Generator.styles)) {
+  const seedStyles = new Set(Object.entries(Generator.styles).flatMap(([style, setting]) => setting.seedStyles ?? [style]));
+  for (let grade = 0; grade <= 11; grade++) for (const style of seedStyles) {
     const candidates = pool.routes['V'+grade][style];
     assert.ok(candidates.length >= 10, 'sparse pool for V'+grade+' '+style);
     for (const holds of candidates) {

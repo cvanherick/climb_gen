@@ -72,7 +72,10 @@
   }
   function contactAnchor(limb,point) {
     const patch=limb.endsWith('Hand') && point?.gripPatch;
-    return patch ? {...point,x:patch.x,y:patch.y,z:patch.z} : point;
+    if (!patch) return point;
+    const { hands, ...surface } = patch;
+    const gripPatch = { ...surface, ...hands?.[limb] };
+    return { ...point, x:gripPatch.x, y:gripPatch.y, z:gripPatch.z, gripPatch };
   }
   function rootFor(limb, torso, body) {
     const spec = LIMBS[limb];
@@ -277,6 +280,13 @@
     const [min, max, hardMin, hardMax] = JOINT_LIMITS[type];
     return (Math.max(0, min - value, value - max) / 25) ** 2 + 4 * (Math.max(0, hardMin - value, value - hardMax) / 10) ** 2;
   }
+  function gripRollCost(preference, roll) {
+    if (!preference) return 0;
+    // Overhead edges and underclings have opposite comfortable roll. Keep
+    // this a preference so unusual grips can still use a legal joint angle.
+    const mismatch = Math.max(0, 35 - Math.sign(preference) * roll);
+    return Math.abs(preference) * (mismatch / 35) ** 2;
+  }
   function twoBone(root, target, upper, lower, bendSide, outward = 0, knee = null, arm = null) {
     const dx = target.x - root.x, dy = target.y - root.y, dz = (target.z || 0) - (root.z || 0);
     const raw = Math.hypot(dx, dy, dz);
@@ -346,7 +356,8 @@
             const angle=restPhase+offset;
             const bend=sideAxis.map((v,i)=>v*Math.cos(angle)+upAxis[i]*Math.sin(angle));
             const n=arm.frame.grip<1 ? relaxedPalm(root,elbow,target,arm.frame.n,arm.frame.grip,arm.side,bend,arm.frame.u) : arm.frame.n;
-            wrist=3*(limitCost('forearmRoll',forearmRollDeg(root,elbow,target,n,arm.side,bend))
+            const roll = forearmRollDeg(root, elbow, target, n, arm.side, bend);
+            wrist=3*(limitCost('forearmRoll',roll) + gripRollCost(arm.frame.rollPreference * (arm.frame.grip ?? 1), roll)
               +limitCost('wrist',angleBetween(vector(elbow,target),arm.frame.u)));
           }
           return 5.5*clearance.cost+.42*elbowIn**2+2*Math.max(0,1.3-elbow.z)**2+2.5*(offset-prior)**2+wrist;
@@ -530,10 +541,9 @@
     const inPlaneLength = Math.hypot(approach[0], approach[1]);
     const toward = inPlaneLength > 1e-4 ? [approach[0] / inPlaneLength, approach[1] / inPlaneLength] : [0, 1];
     const cone = open ? null : holdCone(profile);
-    // Without a hold direction the fingers point up the wall (a hold pulled
-    // down, the most common grip). Following the arm's in-plane line instead
-    // would flip when the shoulder passes over the hand.
-    let fingers = [0, 1];
+    // With no known grip direction, aim along the reach. As the reach becomes
+    // perpendicular to the wall, the palm axis naturally loses in-plane tilt.
+    let fingers = toward, rollPreference = 0;
     if (cone) {
       let best = null;
       for (const axis of cone.axes) {
@@ -549,14 +559,15 @@
       const turn = clamp(best.angle, -limit, limit) * fade * Math.min(1, inPlaneLength / 0.2);
       const c = Math.cos(turn), s = Math.sin(turn);
       fingers = [best.back[0] * c - best.back[1] * s, best.back[0] * s + best.back[1] * c];
+      if (cone.weight === 1) rollPreference = -best.back[1] * Math.max(0, (Math.abs(best.back[1]) - .45) / .55);
     }
-    const [low, high] = (GRIP[open ? 'pinch' : profile?.gripType] || GRIP.edge).tilt;
+    const [low, high] = cone ? (GRIP[profile?.gripType] || GRIP.edge).tilt : [0, Math.PI / 2];
     const along = fingers[0] * approach[0] + fingers[1] * approach[1], into = -approach[2];
     // No palm-over press: nothing is mantled on a 40° overhang.
     const beta = clamp(Math.atan2(into, along), low, high);
     const u = [fingers[0] * Math.cos(beta), fingers[1] * Math.cos(beta), -Math.sin(beta)];
     const n = [-fingers[0] * Math.sin(beta), -fingers[1] * Math.sin(beta), -Math.cos(beta)];
-    return { u, n };
+    return { u, n, rollPreference, wristFreedom: cone ? 0 : 1 };
   }
   // Rotate unit vector a toward unit vector b by fraction t along the arc.
   function slerp(a, b, t) {
@@ -575,7 +586,8 @@
     const along = dot(n, u);
     n = n.map((v, i) => v - along * u[i]);
     if (Math.hypot(...n) < 1e-6) n = b.n;
-    return { u, n: unit(n) };
+    return { u, n: unit(n), rollPreference: (a.rollPreference ?? 0) * (1 - t) + (b.rollPreference ?? 0) * t,
+      wristFreedom: (a.wristFreedom ?? 0) * (1 - t) + (b.wristFreedom ?? 0) * t };
   }
   // A torso search can examine hundreds of poses on exactly the same holds.
   // Resolve those contacts and their support polygon once per stance.
@@ -805,7 +817,11 @@
         add(name('Elbow'),'elbow',angleBetween(vector(elbow,shoulder),vector(elbow,wrist)));
         add(name('Wrist'),'wrist',angleBetween(vector(elbow,wrist),vector(wrist,hand)));
         const frame=pose.handFrames?.[name('Hand')];
-        if(frame) add(name('ForearmRoll'),'forearmRoll',forearmRollDeg(shoulder,elbow,wrist,frame.n,sign,pose.bendVectors?.[name('Hand')]));
+        if (frame) {
+          const roll = forearmRollDeg(shoulder, elbow, wrist, frame.n, sign, pose.bendVectors?.[name('Hand')]);
+          add(name('ForearmRoll'), 'forearmRoll', roll);
+          comfort += gripRollCost((frame.rollPreference ?? 0) * frame.grip, roll);
+        }
         if(!skipFingers) for(const [i,flexion] of pose.hands[side].flexion.entries()) {
           for(const [j,joint] of ['MCP','PIP','DIP'].entries()) {
             const jointName=i===0?'Thumb'+['CMC','MCP','IP'][j]:'Digit'+i+joint;
@@ -957,7 +973,7 @@
     const body = { ...DEFAULT_BODY, ...(options.body || {}) };
     const overhangDeg = options.overhangDeg ?? 40;
     const iterations = options.iterations ?? 16;
-    const geometry = contactGeometry(contacts, placements);
+    const geometry = contactGeometry(contacts, placements, null, options.useGripPatches);
     const endpoints = geometry.targets.map(({ target }) => target).filter(Boolean);
     const mean = endpoints.reduce((acc, p) => ({ x: acc.x + p.x / endpoints.length, y: acc.y + p.y / endpoints.length }), { x: 0, y: 0 });
     const previousTorso = previous || { x: mean.x, y: mean.y - body.torsoLength * 0.7, theta: 0 };
@@ -1489,7 +1505,8 @@
     const motion = options.motion;
     const requestedTorso = torso;
     const physics = Boolean(options.physics && options.space);
-    const geometry = contactGeometry(contacts, placements, motion?.airborne ? motion.movingLimb : null,Boolean(options.space));
+    const useGripPatches = Boolean(options.space || options.useGripPatches);
+    const geometry = contactGeometry(contacts, placements, motion?.airborne ? motion.movingLimb : null, useGripPatches);
     if (options.space) torso = constrainTorso(torso, geometry, body, options.space, motion, options.overhangDeg ?? 40, 2, physics);
     else torso = clampTorsoArticulation(torso, body);
     // The physics solver scores poses itself; skip the planner's torso score.
@@ -1571,7 +1588,7 @@
       }
       if (id == null && !flagged) { pose.points[limb] = rootFor(limb, torso, body); continue; }
       const point=flagged || lookup(placements,id);
-      const endpoint=options.space?contactAnchor(limb,point):point;
+      const endpoint = useGripPatches ? contactAnchor(limb, point) : point;
       const root = rootFor(limb, torso, body);
       let [a, b] = lengths(limb, body, endpoint, motion);
       let boneEndpoint = limbTarget(limb, endpoint, torso, body);
@@ -1588,7 +1605,7 @@
         // An opening hand's palm axis eases toward the arm's line; its palm
         // normal relaxes toward neutral once the elbow is placed (below).
         const grip = motion?.movingLimb === limb ? clamp(motion.grip ?? 1, 0, 1) : 1;
-        if (grip < 1) frame = { u: blendFrames(handFrame(hand, root, null, true), frame, grip).u, n: frame.n, closedU: frame.u, grip };
+        if (grip < 1) frame = { ...frame, u: blendFrames(handFrame(hand, root, null, true), frame, grip).u, closedU: frame.u, grip };
         else frame = { ...frame, grip: 1 };
         [a, b] = [body.upperArm, body.lowerArm];
         boneEndpoint = addScaled(hand, frame.u, -body.palmLength);
@@ -1608,12 +1625,16 @@
         ? {side,yaw:torso.space.chestYaw,right:chestRight,body:upperBody,offset:options.bendOffsets?.[limb],
           prior:options.bendPriors?.[limb],frame}:null;
       let primary = twoBone(root, boneEndpoint, a, b, bendSide, outward, knee, arm);
-      if (frame && frame.grip < 1) {
-        // An open hand continues the forearm rather than the shoulder→hand
-        // line: re-aim the palm along elbow→hand and place the arm again.
+      if (frame && (frame.grip < 1 || frame.wristFreedom)) {
+        // An open hand follows the forearm. An unmeasured grip can also
+        // follow it partway after landing, since its usable edge is unknown.
         const hand = { x: endpoint.x, y: endpoint.y, z: endpoint.z || 0 };
-        frame = { ...frame, u: slerp(unit(vector(primary, hand)), frame.closedU, frame.grip) };
-        boneEndpoint = addScaled(hand, frame.u, -body.palmLength);
+        const u = slerp(unit(vector(primary, hand)), frame.closedU ?? frame.u, frame.grip * (1 - .75 * frame.wristFreedom));
+        const along = dot(frame.n, u);
+        const projectedNormal = frame.n.map((value, i) => value - along * u[i]);
+        const n = unit(Math.hypot(...projectedNormal) > 1e-6 ? projectedNormal : cross(u, cross(frame.n, frame.u)));
+        frame = { ...frame, u, n };
+        boneEndpoint = addScaled(hand, u, -body.palmLength);
         primary = twoBone(root, boneEndpoint, a, b, bendSide, outward, knee, arm ? { ...arm, offset: primary.bendOffset } : arm);
       }
       const candidates = [primary, knee || arm ? primary : twoBone(root, boneEndpoint, a, b, -bendSide, outward)];
@@ -1633,7 +1654,7 @@
       }
       if (frame) {
         const n = frame.grip < 1 ? relaxedPalm(root, joint, boneEndpoint, frame.n, frame.grip, LIMBS[limb].side, joint.bendDirection, frame.u) : frame.n;
-        pose.handFrames[limb] = { u: frame.u, n, grip: frame.grip, wrist: boneEndpoint };
+        pose.handFrames[limb] = { u: frame.u, n, grip: frame.grip, wrist: boneEndpoint, rollPreference: frame.rollPreference };
       }
       if(arm) {
         const clearance=armClearance(root,joint,boneEndpoint,upperBody);

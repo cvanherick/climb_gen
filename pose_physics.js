@@ -68,6 +68,9 @@
     const a = overhangDeg * Math.PI / 180;
     return point.y * Math.cos(a) - (point.z || 0) * Math.sin(a);
   }
+  function jointLimitResidual(diagnostics) {
+    return Math.hypot(...Object.values(diagnostics.jointViolationsDeg).map(degrees => Math.max(0, degrees - .5))) / 10;
+  }
 
   /* Score one candidate. Returns {v, feasibility, cost, pose, effort}. With a
      reference result, a candidate already less feasible than it is rejected
@@ -85,7 +88,7 @@
       const gap = minimum - pose.depth[key];
       if (gap > 0) { wall += gap * gap; deepest = Math.max(deepest, gap); }
     }
-    const feasibility = 10 * Math.max(0, d.maxSegmentResidual - 0.02) + Math.max(0, d.maxAngleViolationDeg - 0.5) / 10
+    const feasibility = 10 * Math.max(0, d.maxSegmentResidual - 0.02) + jointLimitResidual(d)
       + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance) + Math.max(0, deepest - 2)
       + Math.max(0, d.footAboveHip ?? -1); // no foot above the hip line
     return { pose, wall, feasibility };
@@ -129,7 +132,7 @@
       return { v: actual, feasibility: k.feasibility, cost: distance + 0.5 * k.pose.diagnostics.articulationCost + 12 * k.pose.diagnostics.bodyCollision };
     };
     let best = score(clampVector(start)), evaluations = 1, step = STEPS.slice();
-    for (let halvings = 0; halvings < 5 && evaluations < budget && best.feasibility >= 1e-6; ) {
+    for (let halvings = 0; halvings < 8 && evaluations < budget && best.feasibility >= 1e-6; ) {
       let improved = false;
       for (let i = 0; i < start.length && evaluations < budget; i++) {
         if (i >= FLAG && !context.flagging) continue;
@@ -261,7 +264,7 @@
     let best = result.best;
     // Still outside the limits: repair the result and polish it briefly.
     if (best.feasibility >= 1e-6 && repair > 0) {
-      const fixed = repairKeyframe(best.v, context, Math.round(320 * repair));
+      const fixed = repairKeyframe(best.v, context, Math.round(1000 * repair));
       if (fixed.feasibility < best.feasibility - 1e-6) {
         const polished = (yield* search(evaluate(fixed.v, context), 40, STEPS.map((s) => s / 4))).best;
         best = better(polished, best) ? polished : best;
@@ -444,7 +447,7 @@
   function repairState(v, build, budget = 120) {
     const score = (u) => {
       const pose = build(u), d = pose.diagnostics;
-      const feasibility = Math.max(0, d.maxAngleViolationDeg - 0.5) / 10 + 10 * Math.max(0, d.maxSegmentResidual - 0.02)
+      const feasibility = jointLimitResidual(d) + 10 * Math.max(0, d.maxSegmentResidual - 0.02)
         + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance) + Math.max(0, d.footAboveHip ?? -1);
       let distance = 0;
       for (let i = 0; i < u.length; i++) distance += REPAIR_WEIGHTS[i] * (u[i] - v[i]) ** 2;

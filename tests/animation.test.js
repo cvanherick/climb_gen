@@ -6,6 +6,27 @@ const Planner = require('../planner');
 const Animation = require('../animation');
 const IK = require('../ik');
 const Board = require('../board_3d');
+
+test('a hand match lands on its own part of the hold without moving the supporting hand', () => {
+  const placements = new Map([
+    ['match', { x: -6, y: 67, z: 1.5, gripPatch: { x: -6, y: 67, z: 1.5, width: 6,
+      hands: { leftHand: { x: -7.35 }, rightHand: { x: -4.65 } } } }],
+    ['right', { x: 13, y: 63, z: 1 }], ['lf', { x: -9, y: 14, z: 1 }], ['rf', { x: 10, y: 17, z: 1 }],
+  ]);
+  const initialContacts = { leftHand: 'match', rightHand: 'right', leftFoot: 'lf', rightFoot: 'rf' };
+  const contacts = { ...initialContacts, rightHand: 'match' };
+  const initialPose = IK.solve(initialContacts, placements);
+  const plan = { ok: true, initialContacts, initialPose, steps: [
+    { id: 'match', limb: 'rightHand', contacts, pose: IK.solve(contacts, placements, initialPose.torso) },
+  ] };
+  const timeline = Animation.create(plan, placements);
+  const expected = { x: -7.35, y: 67 };
+  for (const progress of [0, .2, .5, .8, 1]) {
+    assert.deepEqual(timeline.sample(timeline.duration * progress).pose.points.leftHand, expected);
+  }
+  assert.deepEqual(timeline.sample(timeline.duration).pose.points.rightHand, { x: -4.65, y: 67 });
+});
+
 function fixture() {
   const context = { window: {} };
   vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);

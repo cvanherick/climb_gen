@@ -27,6 +27,23 @@ test('IK preserves reachable contact anchors and segment lengths', () => {
   }
 });
 
+test('Hand match style requires a mid-route match and excludes narrow holds', () => {
+  const specs = [['start', 5, 0, 32], ['lf', 8, -10, 8], ['rf', 8, 10, 8],
+    ['middle', 6, -8, 48], ['finish', 7, 3, 64]];
+  const placements = new Map(specs.map(([id, , x, y]) => [id, { id, x, y }]));
+  const route = { holds: specs.map(([id, role]) => ({ id, role })) };
+  const options = { style: 'match', numAlternatives: 3, alternativeDepthSlack: 1 };
+  const plan = Planner.plan(route, placements, options);
+  assert.ok(plan.ok, plan.reason);
+  for (const alternate of plan.alternatives) {
+    const match = alternate.steps.find(step => step.role === 6 && step.movementType === 'hand match');
+    assert.equal(match?.contacts.leftHand, 'middle');
+    assert.equal(match.contacts.rightHand, 'middle');
+  }
+  placements.get('middle').gripPatch = { canMatch: false };
+  assert.match(Planner.plan(route, placements, options).reason, /enough space/);
+});
+
 test('planner is deterministic on a bundled TB2 community route', () => {
   const { data, placements } = loadData();
   const candidate = data.generated[0];

@@ -3,8 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#111b1d" />
+    <meta name="theme-color" content="#1b1c17" />
     <title>ClimbGen — TB2 problem generator</title>
+    <script>
+      if (location.pathname.endsWith('/index.shell.html')) location.replace('./index.html' + location.search + location.hash);
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -13,17 +16,21 @@
   <body>
     <div class="app-shell">
       <header class="topbar">
-        <a class="brand" id="brand-home" href="#" aria-label="ClimbGen home"><span class="brand-mark"><i></i><i></i><i></i></span><span>climb<span>gen</span></span></a>
+        <a class="brand" id="brand-home" href="#" aria-label="ClimbGen home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Climb<span>Gen</span></span></a>
         <div class="board-tag" id="context-tag" hidden></div>
       </header>
 
       <main class="page">
         <section id="home-screen" class="home-screen" aria-labelledby="home-title">
-          <div class="home-intro"><h1 id="home-title">Where are you<br /><em>climbing?</em></h1></div>
-          <div class="home-options">
-            <button id="home-tb2" class="home-choice" type="button"><span class="home-choice-detail">40° · Mirror</span><strong>Tension Board 2</strong><small>Generate a problem by grade and style, then watch the beta.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
-            <button id="home-analysis" class="home-choice analysis-entry" type="button"><span class="home-choice-detail">40° · Mirror</span><strong>TB2 Climb Analysis</strong><small>Upload a climbing video to analyze your movement, estimated forces, center of mass, and technique.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+          <div class="home-intro">
+            <p class="wall-spec">Tension Board 2 <span>Mirror · 40°</span></p>
+            <h1 id="home-title">Find your<br /><em>next problem.</em></h1>
+            <div class="home-options">
+              <button id="home-tb2" class="home-choice" type="button"><strong>Set a climb</strong><small>Pick a grade and style, then watch the beta.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+              <button id="home-analysis" class="home-choice analysis-entry" type="button"><strong>Review your beta</strong><small>Analyze contacts and movement from a climbing video.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+            </div>
           </div>
+          <div id="home-wall-preview" class="home-wall-preview" aria-hidden="true"></div>
         </section>
 
         <section id="tb2-view" class="app-view" hidden>
@@ -33,7 +40,7 @@
           </nav>
           <div id="tb2-setup" class="tb2-setup">
             <form id="tb2-settings" class="tb2-step" aria-labelledby="tb2-settings-title">
-              <h1 id="tb2-settings-title">Choose style and grade</h1>
+              <h1 id="tb2-settings-title">Set a climb</h1>
               <div class="tb2-settings-fields">
                 <label>Style <select id="style-select" aria-describedby="style-description"></select></label>
                 <label>Grade <select id="grade-select"><option value="any">Any</option><option>V0</option><option>V1</option><option>V2</option><option>V3</option><option>V4</option><option selected>V5</option><option>V6</option><option>V7</option><option>V8</option><option>V9</option><option>V10</option><option>V11</option></select></label>
@@ -98,11 +105,13 @@
           </div>
 
           <aside class="result-card">
+            <div class="result-summary">
             <div class="result-top"><h2 id="route-title" tabindex="-1">Your climb</h2><span class="angle-chip" id="route-grade"></span></div>
             <p class="result-copy" id="route-copy"></p>
             <button id="beta-button" class="beta-button" type="button">Reveal beta</button>
+            </div>
             <div id="beta-details" hidden>
-            <div class="sequence-heading"><p class="eyebrow">SUGGESTED BETA</p><span id="beta-status" role="status"></span></div>
+            <div class="sequence-heading"><p class="eyebrow">Suggested beta</p><span id="beta-status" role="status"></span></div>
             <div id="playback-controls" class="playback-controls" hidden>
               <button id="playback-toggle" type="button">Pause</button>
               <button id="playback-replay" type="button">Replay</button>

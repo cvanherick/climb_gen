@@ -25,14 +25,29 @@
     if (!spec?.outline?.length) return null;
     const reviewed=hold.profile?.verified && !hold.profile.unknown && hold.profile.pull;
     const toward=reviewed ? unit([-reviewed.x,-reviewed.y,0]) : [0,1,0];
-    const across=[-toward[1],toward[0],0];
+    const across=toward[1] < 0 ? [-toward[1],toward[0],0] : [toward[1],-toward[0],0];
     const ranked=spec.outline.map(([x,y])=>({x,y,reach:x*toward[0]+y*toward[1]})).sort((a,b)=>b.reach-a.reach);
     const [tip,neighbor=tip]=ranked;
-    const widths=spec.outline.map(([x,y])=>x*across[0]+y*across[1]);
     // Stay just inside the top band of the reconstructed hold mesh.
     const rim=.43;
-    return {x:hold.x+rim*(tip.x*.75+neighbor.x*.25),y:hold.y+rim*(tip.y*.75+neighbor.y*.25),z:spec.depth,
-      width:Math.max(...widths)-Math.min(...widths),reviewed:Boolean(reviewed)};
+    const center = [rim*(tip.x*.75+neighbor.x*.25), rim*(tip.y*.75+neighbor.y*.25), 0];
+    const gripLine = dot(center, toward);
+    const crossings = [];
+    for (let i = 0; i < spec.outline.length; i++) {
+      const a = [...spec.outline[i], 0], b = [...spec.outline[(i + 1) % spec.outline.length], 0];
+      const d0 = dot(a, toward) - gripLine, d1 = dot(b, toward) - gripLine;
+      if ((d0 <= 0 && d1 > 0) || (d1 <= 0 && d0 > 0)) crossings.push(dot(mix(a, b, d0 / (d0 - d1)), across));
+    }
+    const width = crossings.length >= 2 ? Math.max(...crossings) - Math.min(...crossings) : 0;
+    const halfSpan = Math.min(1.35, width * .23);
+    const lateral = width > 0 ? clamp(dot(center, across), Math.min(...crossings) + halfSpan, Math.max(...crossings) - halfSpan) : 0;
+    const anchor = add(center, scale(across, lateral - dot(center, across)));
+    return { x:hold.x+center[0], y:hold.y+center[1], z:spec.depth, width, reviewed:Boolean(reviewed),
+      canMatch: width >= 3.7 && hold.profile?.kind !== 'foot' && hold.profile?.gripType !== 'pocket',
+      hands: Object.fromEntries([['leftHand', -1], ['rightHand', 1]].map(([limb, side]) => {
+        const p = add(anchor, scale(across, side * halfSpan));
+        return [limb, { x:hold.x+p[0], y:hold.y+p[1] }];
+      })) };
   }
   function contactPlacements(placements, geometry) {
     return new Map([...placements].map(([id,hold])=>{
@@ -46,14 +61,16 @@
     triangle(a, b, c, color, normals, material = 0) {
       const points = [a, b, c];
       const face = normals ? null : unit(cross(sub(b, a), sub(c, a)));
+      const vertexColors = Array.isArray(color[0]);
       for (let i = 0; i < points.length; i++) {
         const point = points[i];
-        this.data.push(...toWorld(point), ...toWorld(normals?.[i] ?? face), ...color, point[0], point[1], material);
+        this.data.push(...toWorld(point), ...toWorld(normals?.[i] ?? face), ...(vertexColors ? color[i] : color), point[0], point[1], material);
       }
     }
     quad(a, b, c, d, color, normals, material) {
-      this.triangle(a, b, c, color, normals && [normals[0], normals[1], normals[2]], material);
-      this.triangle(a, c, d, color, normals && [normals[0], normals[2], normals[3]], material);
+      const vertexColors = Array.isArray(color[0]);
+      this.triangle(a, b, c, vertexColors ? [color[0], color[1], color[2]] : color, normals && [normals[0], normals[1], normals[2]], material);
+      this.triangle(a, c, d, vertexColors ? [color[0], color[2], color[3]] : color, normals && [normals[0], normals[2], normals[3]], material);
     }
     box(x0, y0, z0, x1, y1, z1, color) {
       this.quad([x0,y0,z1], [x1,y0,z1], [x1,y1,z1], [x0,y1,z1], color);
@@ -115,7 +132,10 @@
     // preserves the measured silhouette and the existing contact depth.
     const bands = [[.99, .02, .08], [1, .20, .10], [.97, .47, .30], [.87, .73, .63], [.70, .93, 1.2], [.40, 1, 2.5]];
     const outlineCenter = scale(spec.outline.reduce((sum, [x, y]) => add(sum, [x, y, 0]), [0, 0, 0]), 1 / spec.outline.length);
-    const points = spec.outline;
+    const points = spec.outline.length <= 10 ? spec.outline.flatMap((point, i, outline) => {
+      const next = outline[(i + 1) % outline.length];
+      return [mix(point, next, .10), mix(point, next, .90)];
+    }) : spec.outline;
     const rings = bands.map(([width, height, slope]) => points.map(([x, y], i) => {
       const prev = points[(i + points.length - 1) % points.length], next = points[(i + 1) % points.length];
       const tangent = sub(next, prev);
@@ -137,30 +157,49 @@
     }
   }
 
+  function holdShadow(mesh, hold, spec) {
+    const radius = spec.outline.reduce(([rx, ry], [x, y]) => [Math.max(rx, Math.abs(x)), Math.max(ry, Math.abs(y))], [1, 1]);
+    const center = [hold.x + .24 * spec.depth, hold.y - .36 * spec.depth, .017];
+    const point = (size, i) => add(center, [(radius[0] + .55) * size * Math.cos(i * Math.PI / 8),
+      (radius[1] + .65) * size * Math.sin(i * Math.PI / 8), 0]);
+    const dark = [.39, 0, 0], clear = [0, 0, 0];
+    for (let i = 0; i < 16; i++) {
+      const outer = [point(1.5, i), point(1.5, i + 1)], inner = [point(.68, i), point(.68, i + 1)];
+      mesh.quad(inner[0], outer[0], outer[1], inner[1], [dark, clear, clear, dark], null, 4);
+      mesh.triangle(center, inner[0], inner[1], dark, null, 4);
+    }
+  }
+
   function drawIndicator(mesh, hold, spec, color, focused) {
     const z = spec.depth + .1, radius = Math.max(2.1, ...spec.outline.map(([x, y]) => Math.hypot(x, y))) + .48;
     const point = (r, i) => [hold.x + r * Math.cos(i * Math.PI / 12), hold.y + r * Math.sin(i * Math.PI / 12), z];
     const width = focused ? 1.14 : .75;
     for (let i = 0; i < 24; i++) {
-      mesh.quad(point(radius - width, i), point(radius, i), point(radius, i + 1), point(radius - width, i + 1), color);
+      mesh.quad(point(radius - width, i), point(radius, i), point(radius, i + 1), point(radius - width, i + 1), color, null, 5);
     }
   }
   function boardMesh(placements, geometry) {
     const mesh = new Mesh();
-    const plywood = [[.78,.72,.61], [.8,.75,.65], [.77,.71,.61]];
+    const plywood = [[.71,.58,.42], [.75,.62,.47], [.73,.60,.44]];
     // Built in inches: 144 × 144 in face, angled 40° from vertical.
-    mesh.box(-72, 0, -1.5, 72, 144, -.10, [.54,.42,.29]);
+    mesh.box(-72, 0, -1.5, 72, 144, -.06, [.48,.33,.22]);
+    for (const x of [-70, -2, 66]) mesh.box(x, 0, -4.7, x + 4, 144, -1.5, [.42,.28,.18]);
+    for (const y of [1, 46, 94, 140]) mesh.box(-72, y, -5.2, 72, y + 3.2, -3.7, [.40,.28,.20]);
     for (let row = 0; row < 3; row++) for (let col = 0; col < 3; col++) {
       const x0 = -71.96 + col * 48, x1 = x0 + 47.92;
       const y0 = row * 48 + .04, y1 = y0 + 47.92;
       mesh.quad([x0,y0,0], [x1,y0,0], [x1,y1,0], [x0,y1,0], plywood[(row * 2 + col) % 3], null, 3);
     }
-    mesh.quad(...[[-142,-.2,190],[142,-.2,190],[142,-.2,-104],[-142,-.2,-104]].map(fromWorld), [.20,.24,.24]);
-    for (let x = -132; x < 142; x += 12) {
-      mesh.quad(...[[x,-.18,190],[x+.13,-.18,190],[x+.13,-.18,-104],[x,-.18,-104]].map(fromWorld), [.25,.29,.28]);
+    mesh.quad(...[[-180,-3,220],[180,-3,220],[180,-3,-130],[-180,-3,-130]].map(fromWorld), [.17,.16,.145]);
+    for (let x = -102; x < 102; x += 34) {
+      const mat = [.26,.28,.24];
+      const worldQuad = (a, b, c, d) => mesh.quad(...[a, b, c, d].map(fromWorld), mat, null, 6);
+      worldQuad([x+.32,-.22,161],[x+33.68,-.22,161],[x+33.68,-.22,3],[x+.32,-.22,3]);
+      worldQuad([x+.32,-.22,3],[x+33.68,-.22,3],[x+33.68,-2.9,2],[x+.32,-2.9,2]);
     }
-    for (let z = -96; z < 190; z += 12) {
-      mesh.quad(...[[-142,-.18,z],[142,-.18,z],[142,-.18,z-.13],[-142,-.18,z-.13]].map(fromWorld), [.25,.29,.28]);
+    for (const [id, hold] of placements) {
+      const spec = geometry.holds[id];
+      if (spec) holdShadow(mesh, hold, spec);
     }
     for (const [id, hold] of placements) {
       const spec = geometry.holds[id];
@@ -308,29 +347,50 @@
         vEye = -relative;
       }`);
     const fragment = shader(gl.FRAGMENT_SHADER, `
+      #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+      #else
       precision mediump float;
+      #endif
       uniform sampler2D woodPhoto, plasticPhoto;
       varying mediump vec3 vNormal, vColor, vSurface, vEye;
       void main() {
+        float material = vSurface.z;
+        if (material > 4.5 && material < 5.5) {
+          gl_FragColor = vec4(vColor, 1.0);
+          return;
+        }
+        if (material > 3.5 && material < 4.5) {
+          gl_FragColor = vec4(.19, .122, .072, vColor.x);
+          return;
+        }
         vec3 normal = normalize(vNormal);
         vec3 light = normalize(vec3(-0.48, 0.66, 0.80));
         float diffuse = max(0.0, dot(normal, light));
         float fill = max(0.0, dot(normal, normalize(vec3(.65, .30, .65))));
         vec3 pigment = vColor;
+        vec2 p = vSurface.xy;
+        float grit = fract(52.9829189 * fract(dot(floor(p * 37.0), vec2(.06711056, .00583715))));
         float shine = .035;
-        if (vSurface.z > 2.5) {
-          vec2 p = vSurface.xy;
-          float waviness = sin(p.y * .16) + .35 * sin(p.y * .62);
-          float grain = sin(p.x * 3.9 + waviness) + .46 * sin(p.x * 8.9 + waviness);
-          pigment *= .98 + .022 * grain;
-        } else if (vSurface.z > .5) {
-          vec2 uv = vec2((vSurface.x + 68.0) / 136.0, (144.0 - vSurface.y) / 144.0);
-          vec4 art = vSurface.z < 1.5 ? texture2D(woodPhoto, uv) : texture2D(plasticPhoto, uv);
-          pigment = mix(pigment, art.rgb, smoothstep(.28, .85, art.a) * .82);
-          shine = vSurface.z < 1.5 ? .038 : .075;
+        if (material > 5.5) {
+          pigment *= .92 + .12 * grit + .05 * sin(p.x * .82) * sin(p.y * .9);
+          shine = .012;
+        } else if (material > 2.5) {
+          float waviness = 1.7 * sin(p.y * .12 + p.x * .07) + .42 * sin(p.y * .52);
+          float grain = sin(p.x * 2.9 + waviness) + .45 * sin(p.x * 10.9 + waviness);
+          float knot = sin(p.x * .36 + sin(p.y * .29)) * sin(p.y * .14);
+          pigment *= .94 + .04 * grain + .035 * knot + .045 * grit;
+          shine = .024;
+        } else if (material > .5) {
+          vec2 uv = vec2((p.x + 68.0) / 136.0, (144.0 - p.y) / 144.0);
+          vec4 art = material < 1.5 ? texture2D(woodPhoto, uv) : texture2D(plasticPhoto, uv);
+          pigment = mix(pigment, art.rgb, smoothstep(.32, .88, art.a) * .94);
+          float chalk = clamp(sin(p.x * 1.8 + sin(p.y * 2.6)) * sin(p.y * 2.4), 0.0, 1.0);
+          pigment = mix(pigment, vec3(.89, .88, .83), chalk * grit * (material < 1.5 ? .05 : .105));
+          shine = material < 1.5 ? .034 : .05;
         }
-        float highlight = pow(max(0.0, dot(normal, normalize(light + normalize(vEye)))), 28.0) * shine;
-        gl_FragColor = vec4(pigment * (.55 + .41 * diffuse + .14 * fill) + highlight, 1.0);
+        float highlight = pow(max(0.0, dot(normal, normalize(light + normalize(vEye)))), 36.0) * shine;
+        gl_FragColor = vec4(pigment * (.63 + .40 * diffuse + .16 * fill) + highlight, 1.0);
       }`);
     gl.attachShader(program, vertex);
     gl.attachShader(program, fragment);
@@ -340,7 +400,10 @@
     gl.deleteShader(fragment);
     gl.useProgram(program);
     gl.enable(gl.DEPTH_TEST);
-    gl.clearColor(.055, .086, .09, 1);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(.093, .089, .071, 1);
     const attributes = ['position', 'normal', 'color', 'surface'].map(name => gl.getAttribLocation(program, name));
     const uniforms = Object.fromEntries(['eye', 'right', 'up', 'forward', 'lens'].map(name => [name, gl.getUniformLocation(program, name)]));
     attributes.forEach(location => gl.enableVertexAttribArray(location));
@@ -518,5 +581,5 @@
       },
     };
   }
-  return { create, contactPlacements, toWorld };
+  return { create, contactPlacements, gripPatch, toWorld };
 });

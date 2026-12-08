@@ -23,6 +23,8 @@
   const styles = {
     any: { label: 'Any style', description: 'Try a different movement theme each time.' },
     static: { label: 'Static', description: 'Shorter reaches from stable, supported positions.' },
+    match: { label: 'Hand match', description: 'Bring both hands onto a roomy hold mid-climb, then release one to continue.',
+      intent: 'hand match', seedStyles: ['static', 'any'] },
     dynamic: { label: 'Dyno-like', description: 'A compact setup into one long reach and a positive catch.' },
     traverse: { label: 'Traverse', description: 'Link sideways moves before climbing to the finish.', intent: 'rising traverse' },
     compression: { label: 'Compression', description: 'Bring the hands into opposition and support the squeeze with your feet.', intent: 'compression' },
@@ -38,14 +40,19 @@
     'rising traverse': { beats: [[7, 16], [24, 26], [42, 38], [40, 54], [32, 70]], crux: 2 },
     'setup and reach': { beats: [[3, 12], [9, 23], [21, 49], [16, 58], [11, 72]], crux: 2 },
     'compression': { beats: [[-9, 15], [18, 27], [4, 31], [14, 49], [20, 66]], crux: 2 },
+    'hand match': { beats: [[-9, 14], [10, 26], [4, 42], [22, 53], [27, 69]], crux: 2 },
     'foot-led reach': { beats: [[7, 13], [13, 22], [21, 48], [14, 58], [24, 72]], crux: 2 },
     'cross-through': { beats: [[-9, 12], [9, 21], [25, 34], [17, 51], [31, 70]], crux: 2 },
     'power sequence': { beats: [[-8, 13], [18, 24], [-6, 42], [17, 54], [3, 71]], crux: 2 },
     'sustained sequence': { beats: [[7, 13], [17, 26], [12, 39], [23, 51], [15, 64], [24, 78]], crux: 3 },
   };
-  const phrases = Object.keys(patterns);
+  const phrases = Object.keys(patterns).filter(phrase => phrase !== 'hand match');
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const mean = values => values.reduce((sum, n) => sum + n, 0) / Math.max(1, values.length);
+  function matchFit(points) {
+    return Math.max(0, ...points.filter(point => point.gripPatch?.canMatch)
+      .map(point => .4 + .6 * clamp01((point.gripPatch.width - 3.7) / 3)));
+  }
   function lengthConsistency(lengths) {
     const center = mean(lengths);
     const spread = Math.sqrt(mean(lengths.map(length => (length - center) ** 2)));
@@ -66,6 +73,7 @@
     return hands.map((_, index) => handSignature(hands.filter((_, i) => i !== index), mirror));
   }
   function movementFit(points, phrase) {
+    if (phrase === 'hand match') return matchFit(points.slice(1, -1));
     // Work in board coordinates. A mirrored sequence has the same character.
     const moves = points.slice(1).map((point, index) => {
       const dx = point.x - points[index].x, dy = point.y - points[index].y;
@@ -161,6 +169,7 @@
   }
   function betaFit(holds, placements, plan, phrase) {
     const steps = plan.steps || [];
+    if (phrase === 'hand match') return Number(steps.some(step => step.role === roles.hand && step.movementType === 'hand match'));
     const advances = handAdvances(steps);
     const lengths = advances.map(step => step.movementDistance).filter(Number.isFinite);
     if (phrase === 'power sequence') {
@@ -558,6 +567,7 @@
         const evaluation = evaluator?.score(holds, placements, chosenGrade) || null;
         const repeat = recentOverlap(holds, named);
         const intent = movementFit(line ?? handLine(holds, placements), phrase);
+        if (style === 'match' && intent === 0) return;
         const setterScore = (evaluation?.rankScore ?? 0) + 1.1 * intent - .85 * repeat;
         ranked.push({ holds, grade: chosenGrade, source, changed, signature: signature(holds), generatedOnDemand: true,
           evaluation, setterScore });
@@ -669,7 +679,8 @@
     function exportedCandidates(grade, style) {
       if (options.useExported === false || learnedPool?.layoutId !== data.layout_id || learnedPool?.angle !== data.angle) return [];
       const routeGroups = learnedPool.routes?.[grade];
-      const fromTransformer = (routeGroups?.[style] || []).map(holds => ({ holds, model: 'transformer', ordered: true }));
+      const seeds = (styles[style]?.seedStyles || [style]).flatMap(key => routeGroups?.[key] || []);
+      const fromTransformer = seeds.map(holds => ({ holds, model: 'transformer', ordered: true }));
       const fromDiffusion = (data.generated || []).filter(row =>
         row.generator === 'grade-conditional-ddpm' && row.source?.grade === grade).flatMap(row => {
         const holds = style === 'dynamic' ? compactDynoHolds(row.holds, placements) : row.holds;
@@ -709,6 +720,7 @@
           || new Set(holds.map(([id]) => String(id))).size !== holds.length
           || !assess(holds, placements, { variableLength: record.model === 'transformer' }).ok) continue;
         if (style === 'dynamic' && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
+        if (style === 'match' && !matchFit(middleHolds(holds).map(id => placements.get(String(id))))) continue;
         const key = handSignature(holds, mirror);
         if (modelSignatures.has(key) || !novel(holds, key, false, named)) continue;
         modelSignatures.add(key);
@@ -742,7 +754,8 @@
         }
         if (!betaPlan?.ok) return null;
         const betas = betaPlan.alternatives?.length ? betaPlan.alternatives : [betaPlan];
-        const ranked = betas.map(plan => {
+        const eligible = style === 'match' ? betas.filter(plan => betaFit(candidate.holds, placements, plan, 'hand match')) : betas;
+        const ranked = eligible.map(plan => {
           const actualFit = betaFit(candidate.holds, placements, plan, movementIntent);
           let motion;
           try { motion = config.assessMotion?.(plan) ?? null; }
@@ -805,7 +818,9 @@
         remember(best);
         return best;
       }
-      throw Object.assign(new Error(`Could not find a beta-plannable variant after ${checks} quality-checked attempts. Generate again.`),
+      const failure = style === 'match' ? 'No reachable mid-climb match found. Generate again or try another grade.'
+        : `Could not find a beta-plannable variant after ${checks} quality-checked attempts. Generate again.`;
+      throw Object.assign(new Error(failure),
         { code: 'NO_PLAYABLE_CLIMB' });
     }
     return { generate, generatePlayable, grades, countGenerated: () => seen.size, assess: (holds) => assess(holds, placements, { variableLength: true }) };

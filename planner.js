@@ -17,7 +17,8 @@
     const maxDepth = options.maxDepth ?? 30;
     const allowFlags = options.allowFlags ?? true;
     const style = options.style;
-    const staticStyle = style === 'static' || style === 'footwork' || style === 'sustained';
+    const requireMatch = style === 'match';
+    const staticStyle = style === 'static' || style === 'footwork' || style === 'sustained' || requireMatch;
     const intent = options.movementIntent;
     const weights = {
       reach: 0.28, stability: 0.12, effort: 1, awkwardness: 1 / 90,
@@ -35,6 +36,8 @@
     const feet = holds.filter((h) => h.role === 8);
     if (starts.length < 1 || !required.some((h) => h.role === 7) || !required.some((h) => h.role === 6)) return { ok: false, reason: 'Route needs start, hand and finish holds.', expanded: 0 };
     const handholds = [...starts, ...required];
+    const matchHolds = required.filter(h => h.role === 6 && h.position.gripPatch?.canMatch !== false);
+    if (requireMatch && !matchHolds.length) return { ok: false, reason: 'No mid-route hold has enough space for a hand match.', expanded: 0 };
     const footTargets = holds.filter(h => h.role !== 7);
     const middleIds = required.filter(h => h.role === 6).map(idOf);
     const mustUse = new Set((options.requiredHandIds || []).map(String));
@@ -67,17 +70,17 @@
     const initial = [];
     for (const stance of stances) {
       const contacts = { leftHand: idOf(left), rightHand: idOf(right), leftFoot: stance.leftFoot, rightFoot: stance.rightFoot };
-      const pose = IK.solve(contacts, placements, null, { overhangDeg });
+      const pose = IK.solve(contacts, placements, null, { overhangDeg, useGripPatches: requireMatch });
       if (!feasible(pose)) continue;
       initial.push({ contacts, initialContacts: contacts, initialPose: pose, visited: new Set(), pose, g: initial.length * .15, path: [], depth: 0 });
       if (initial.length >= (options.numStartingStances ?? 1)) break;
     }
     if (!initial.length) return { ok: false, reason: 'No contact sequence with a reachable starting stance on the selected feet.', expanded: 0 };
-    const keyOf = (s) => `${LIMBS.map(l => s.contacts[l]).join(',')}|${[...s.visited].sort().join(',')}`;
+    const keyOf = (s) => `${LIMBS.map(l => s.contacts[l]).join(',')}|${[...s.visited].sort().join(',')}|${requireMatch && !!s.matched}`;
     const seen = new Map(initial.map(state => [keyOf(state), state.g]));
     const missingMiddle = s => Math.max(0, minimumUsed - middleIds.filter(id => s.visited.has(id)).length,
       middleIds.filter(id => mustUse.has(id) && !s.visited.has(id)).length);
-    const atFinish = s => missingMiddle(s) === 0 && finishIds.has(s.contacts.leftHand) && finishIds.has(s.contacts.rightHand)
+    const atFinish = s => missingMiddle(s) === 0 && (!requireMatch || s.matched) && finishIds.has(s.contacts.leftHand) && finishIds.has(s.contacts.rightHand)
       && (finishIds.size === 1 || s.contacts.leftHand !== s.contacts.rightHand);
     const nextTargets = s => missingMiddle(s) ? required.filter(h => h.role === 6 && !s.visited.has(idOf(h))) : finishes;
     const heuristic = s => {
@@ -88,10 +91,12 @@
       const feetY = planted.reduce((sum, p) => sum + p.y, 0) / planted.length;
       const missingHands = missingMiddle(s)
         + Number(!finishIds.has(s.contacts.leftHand)) + Number(!finishIds.has(s.contacts.rightHand));
+      const matchDistance = requireMatch && !s.matched
+        ? 1.65 + Math.min(...matchHolds.map(hold => Math.min(...hands.map(hand => distance(hold.position, hand))))) / 20 : 0;
       // Estimate both hand placements and the footwork needed to bring the hips
       // within reaching distance of the finish. This gives a useful step-up a
       // place in the beam even though it does not tick off another handhold.
-      return weights.movement * (1.65 * missingHands + Math.max(0, finishY - 60 - feetY) / 18 + nearest / 55);
+      return weights.movement * (1.65 * missingHands + Math.max(0, finishY - 60 - feetY) / 18 + nearest / 55 + matchDistance);
     };
     const rank = s => s.g + s.remaining;
     const body = IK.DEFAULT_BODY;
@@ -159,15 +164,17 @@
             const flag = target == null;
             const id = flag ? null : idOf(target);
             if (current.contacts[limb] === id) continue;
-            if (!flag && target.role === 7 && !middleComplete) continue;
+            if (!flag && target.role === 7 && (!middleComplete || (requireMatch && !current.matched))) continue;
             // Feet can use any hold on the route except the finish: footholds
             // and every hand hold (start or middle, used or not yet), as long
             // as no hand is on it at the time.
             const occupiedBy = flag ? [] : LIMBS.filter((other) => other !== limb && current.contacts[other] === id);
-            const canMatch = occupiedBy.length && (isHand
+            const canMatch = occupiedBy.length > 0 && (isHand
               ? occupiedBy.every((other) => other.endsWith('Hand'))
               : occupiedBy.every((other) => other.endsWith('Foot')));
             if (occupiedBy.length && !canMatch) continue;
+            const middleMatch = isHand && canMatch && target.role === 6;
+            if (middleMatch && target.position.gripPatch?.canMatch === false) continue;
             const contacts = { ...current.contacts, [limb]: id };
             if (!flag && otherLimbs.some((other, i) => support[i] && distance(target.position, support[i]) >
               maxSpan[Number(!isHand) + Number(other.endsWith('Foot'))])) { invalidTransitions++; continue; }
@@ -177,7 +184,7 @@
             let pose = contactPoses.get(poseKey);
             if (!pose || distance(pose.torso, current.pose.torso) > 20
               || LIMBS.some(l => pose.bendDirections[l] !== current.pose.bendDirections[l])) {
-              pose = IK.solve(contacts, placements, current.pose.torso, { overhangDeg, iterations: 4, previousPose: current.pose });
+              pose = IK.solve(contacts, placements, current.pose.torso, { overhangDeg, iterations: 4, previousPose: current.pose, useGripPatches: requireMatch });
               if (feasible(pose)) contactPoses.set(poseKey, pose);
             }
             const diag = pose.diagnostics;
@@ -266,6 +273,7 @@
             const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + crossedFeetPenalty + flaggedPenalty + sequenceBias + .36 * pullTransition;
             const next = {
               contacts, initialContacts: current.initialContacts, initialPose: current.initialPose, visited, pose, depth: depth + 1,
+              matched: current.matched || middleMatch,
               g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + weights.stability * diag.stabilityCost + (diag.holdDirectionCost || 0) * 0.5 + (diag.footDifficultyCost || 0) * 0.15 + (diag.handDifficultyCost || 0) * 0.1 + (diag.handGripCost || 0) * 0.15 + repeatsLimb + movementQualityPenalty,
               path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement,
                 stepRise: targetPosition.y - oldPosition.y, releaseSupportDistance: releaseDistance, dynamicDemand: handDemand, pullTransition,
