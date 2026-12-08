@@ -228,7 +228,7 @@ def route_holds_from_scores(scores, counts, placements, rng):
     return holds
 
 
-def project_scores_onto_route(scores, reference, placements, rng, grade_frequency):
+def project_scores_onto_route(scores, reference, placements, rng, grade_frequency, *, min_hand_edits=0):
     """Project model scores onto a grade-matched, climb-shaped route.
 
     Independent per-hold argmaxes often create disconnected sets. Starting
@@ -243,8 +243,14 @@ def project_scores_onto_route(scores, reference, placements, rng, grade_frequenc
         return None
     edit_count = min(len(mutable), 1 + int(rng.integers(0, 3)))
     edit_order = list(rng.permutation(mutable)[:edit_count])
+    if min_hand_edits:
+        hands = [index for index in mutable if holds[index][1] == 6]
+        mandatory = list(rng.permutation(hands)[:min_hand_edits])
+        edit_order = mandatory + [i for i in edit_order if i not in mandatory][:max(0, edit_count - len(mandatory))]
     used = {str(hold_id) for hold_id, _ in holds}
     changed = 0
+    hand_edits = 0
+    replaced = set()
     for route_index in edit_order:
         old_id, role = holds[route_index]
         old = placements[hold_index[old_id]]
@@ -252,7 +258,7 @@ def project_scores_onto_route(scores, reference, placements, rng, grade_frequenc
         candidates = []
         for placement_index, candidate in enumerate(placements):
             candidate_id = str(candidate["id"])
-            if candidate_id in used:
+            if candidate_id in used or (min_hand_edits and candidate_id in replaced):
                 continue
             distance = math.hypot(candidate["x"] - old["x"], candidate["y"] - old["y"])
             if not 4 <= distance <= 24:
@@ -271,10 +277,12 @@ def project_scores_onto_route(scores, reference, placements, rng, grade_frequenc
         choice = int(rng.choice(len(shortlist), p=logits / logits.sum()))
         replacement_id = shortlist[choice][2]
         used.remove(str(old_id))
+        replaced.add(str(old_id))
         used.add(str(replacement_id))
         holds[route_index] = [replacement_id, role]
         changed += 1
-    return (holds, changed) if changed else None
+        hand_edits += role == 6
+    return (holds, changed) if changed and hand_edits >= min_hand_edits else None
 
 
 def train_model(data, epochs, seed):
@@ -396,10 +404,10 @@ def train_model(data, epochs, seed):
 
 
 @torch.no_grad()
-def sample_diffusion(model, grades, betas, alphas, alpha_bar, hold_count, guidance=2.2):
+def sample_diffusion(model, grades, betas, alphas, alpha_bar, hold_count, guidance=2.2, generator=None):
     device = next(model.parameters()).device
     grades_tensor = torch.tensor([GRADES.index(g) for g in grades], dtype=torch.long, device=device)
-    state = torch.randn(len(grades), hold_count * len(ROLE_ORDER), device=device)
+    state = torch.randn(len(grades), hold_count * len(ROLE_ORDER), device=device, generator=generator)
     for step in range(NUM_STEPS, 0, -1):
         t = torch.full((len(grades),), step, dtype=torch.long, device=device)
         uncond = torch.full_like(grades_tensor, UNCONDITIONAL_GRADE)
@@ -413,7 +421,7 @@ def sample_diffusion(model, grades, betas, alphas, alpha_bar, hold_count, guidan
         ab = alpha_bar[step - 1]
         state = (state - beta / torch.sqrt(1 - ab) * eps) / torch.sqrt(alpha)
         if step > 1:
-            state = state + torch.sqrt(beta) * torch.randn_like(state)
+            state = state + torch.sqrt(beta) * torch.randn(state.shape, device=device, generator=generator)
     return state.cpu().numpy().reshape(len(grades), hold_count, len(ROLE_ORDER))
 
 

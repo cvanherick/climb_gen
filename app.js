@@ -14,7 +14,9 @@
   const loadRows=new Map();
   let analysisView, activeView = 'home';
   let tb2Step = 'settings';
+  let generationSequence = crypto.getRandomValues(new Uint32Array(1))[0];
   let holdProfileRevision = 0;
+  let afterGeneration = null; // deferred hold-data update while a route is being generated
   let dataset, routeGenerator, generatedCount = 0, betaFrame = 0, betaPaused = false, betaPlaybackIndex = 0, betaResult = null, betaAlternatives = [], activeBetaIndex = 0, currentPose = null, generating = false, currentProblem = null;
 
   function point(x, y) {
@@ -67,6 +69,7 @@
       });
     }
   }
+  const physicsBalanced=(e)=>Boolean(e && e.forceResidual<=.03 && e.torqueResidual<=.5);
   function drawLoadPanel(figure,balance,forceVisible) {
     const panel=$('board-3d-force-panel');
     panel.hidden=!forceVisible;
@@ -76,7 +79,10 @@
     const now=performance.now();
     if(!betaPaused && now-lastLoadReportAt<120)return;
     lastLoadReportAt=now;
-    const estimate=balance?ClimbGenIK.forceRanges(figure,balance):null;
+    // Physics poses report the solver's single static estimate per contact.
+    const estimate=!balance?null:figure?.physics
+      ?(physicsBalanced(balance)?{rows:balance.contacts.map(c=>({limb:c.limb,percent:100*c.magnitude,min:100*c.magnitude,max:100*c.magnitude})),scenarios:1}:null)
+      :ClimbGenIK.forceRanges(figure,balance);
     const status=$('hold-load-status');
     status.textContent=estimate ? (figure.motion?.airborne?'Static estimate during limb movement':'Estimated static load') :
       figure?'No reliable load estimate for this frame.':'Reveal beta to see load estimates.';
@@ -113,9 +119,9 @@
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
       const show=$('board-3d-forces').checked;
-      const forces=figure?.depth && show ? ClimbGenIK.supportForces(figure) : null;
-      const display=forces ? {...forces,beta:true,onHold:true,
-        contacts:ClimbGenIK.usableBalance(forces)?forces.contacts:[]} : null;
+      const forces=figure?.depth && show ? (figure.physics ? ClimbGenIK.contactEffort(figure) : ClimbGenIK.supportForces(figure)) : null;
+      const usable=forces && (figure.physics ? physicsBalanced(forces) : ClimbGenIK.usableBalance(forces));
+      const display=forces ? {...forces,beta:true,onHold:true,contacts:usable?forces.contacts:[]} : null;
       spatialView.update(route, step?.id, figure, display);
       drawLoadPanel(figure,forces,show);
       return;
@@ -239,18 +245,50 @@
   function routeHolds(record) {
     return record.holds.map(([id, role]) => ({ id, role }));
   }
+  const generationBackend = document.documentElement.dataset.generationBackend === 'true';
+  $('generation-model-field').hidden = !generationBackend;
+
+  async function fetchCandidates(query) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch('./api/candidates', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(query), signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`Model service returned HTTP ${response.status}`);
+      return await response.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   async function sampleProblem() {
+    const sequence = generationSequence;
+    generationSequence = (generationSequence + 1) >>> 0;
     const targetGrade = $('grade-select').value;
     const climbStyle = $('style-select').value;
     const typedName = $('climb-name').value.trim();
     const climbName = typedName || `Climb ${String(generatedCount + 1).padStart(2, '0')}`;
+    const model = generationBackend ? $('generation-model').value : 'hybrid';
+    const requireModel = generationBackend && model !== 'hybrid';
+    let modelBatch;
+    if (generationBackend) {
+      $('tb2-generation-status').textContent = 'Sampling new climbs…';
+      try {
+        modelBatch = await fetchCandidates({ grade: targetGrade, style: climbStyle, name: climbName,
+          sequence, model });
+      } catch (error) {
+        if (requireModel) throw error;
+        console.warn('Live models unavailable. Using local TB2 generation.', error);
+      }
+    }
     const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
     const candidate = await routeGenerator.generatePlayable(
-      { grade: targetGrade, name: climbName, sequence: generatedCount, style: climbStyle },
+      { grade: modelBatch?.grade || targetGrade, name: climbName, sequence, style: climbStyle },
       (variant) => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
         maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, movementIntent: variant.source.movementIntent,
       }),
-      { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3,
+      { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3, modelCandidates: modelBatch?.candidates, requireModel,
         assessMotion: plan => ClimbGenAnimation.create(plan, anchors, { probe: true }),
         onProgress: (attempt, total) => {
           $('tb2-generation-status').textContent = `Checking climb ${attempt} of ${total}…`;
@@ -294,7 +332,9 @@
     $('playback-alternative').disabled = true;
     currentPose = null;
     betaPlaybackIndex = 0;
-    $('board-status').textContent = 'Problem ready';
+    const source = problem.source.model;
+    $('board-status').textContent = source === 'rnn' ? 'RNN generated' : source === 'diffusion' ? 'Diffusion generated'
+      : generationBackend ? 'Local generation' : 'Problem ready';
     $('board-status').classList.add('ready');
     $('sequence-list').replaceChildren();
     showTB2Step('result');
@@ -308,8 +348,67 @@
     return li;
   }
   const posOf = (id) => holdMap.get(String(id));
-  function revealBeta() {
+  // Physics keyframes per plan (pose_physics.js). `?beta=legacy` keeps the
+  // earlier scripted stance for comparison.
+  const physicsKeyframes = new WeakMap();
+  const legacyBeta = new URLSearchParams(location.search).get('beta') === 'legacy' || !window.ClimbGenPosePhysics;
+  let poseSolve = null, betaRanking = null;
+  function cancelPoseSolve() { poseSolve?.abort(); poseSolve = null; }
+  function solveProgress(progress) {
+    $('beta-status').textContent = progress.phase === 'rank'
+      ? `COMPARING BETAS ${progress.alternative}/${progress.of}`
+      : `SOLVING BODY POSES ${Math.min(99, Math.round(100 * progress.done / Math.max(1, progress.total)))}%`;
+  }
+  function betaRow(step, i, keyframes) {
+    const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · dynamic' : '';
+    return sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}${dynamic}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand');
+  }
+  function plannerReport(result) {
+    const keyframes = physicsKeyframes.get(result);
+    const ranked = betaRanking?.ranked;
+    const physics = legacyBeta ? 'disabled (?beta=legacy): scripted stance, display-only force estimate' : keyframes ? {
+      model: 'static equilibrium per keyframe (release, catch, settled): hand forces inside each hold\'s pull cone and capped by its strength, toe friction, joint torque over capacity; no momentum',
+      holdData: holdMap.values().next().value?.profile?.source || 'unknown',
+      solveMs: betaRanking?.solveMs != null ? Math.round(betaRanking.solveMs) : null,
+      chosenPlannerRank: ranked ? ranked[activeBetaIndex]?.index + 1 : null,
+      dynamicMoves: keyframes.totals.dynamicMoves,
+      peakEffort: { ...keyframes.totals.peak, effort: Number(keyframes.totals.peak.effort.toFixed(2)) },
+      infeasibleKeyframes: keyframes.totals.infeasibleKeyframes,
+      maxForceResidualBW: Number(keyframes.totals.maxForceResidual.toFixed(3)),
+      alternatives: ranked?.map((r, i) => ({ shownAs: i + 1, plannerRank: r.index + 1, score: Number(r.score.toFixed(1)), catchEffort: Number(r.catchEffort.toFixed(1)),
+        peakEffort: Number(r.peak.toFixed(1)), infeasibleCatches: r.infeasible, unbalancedCatches: r.dynamic, plannerCost: Number(r.plannerCost.toFixed(1)) })),
+    } : 'not solved yet';
+    return JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', physical: legacyBeta ? 'unverified; no force, friction, grip, collision, or fall simulation' : 'static equilibrium with hold cones; no dynamics, collisions or falls' }, physics, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
+  }
+  function alternativeLabel() {
+    if (betaAlternatives.length < 2) return 'One beta found';
+    const effort = betaRanking?.ranked?.[activeBetaIndex];
+    return `Beta ${activeBetaIndex + 1} / ${betaAlternatives.length}${effort ? ` · effort ${effort.catchEffort.toFixed(0)}` : ''} · next`;
+  }
+  function showBeta() {
+    const keyframes = physicsKeyframes.get(betaResult);
+    $('playback-alternative').disabled = betaAlternatives.length < 2;
+    $('playback-alternative').textContent = alternativeLabel();
+    currentProblem.betaSteps = betaResult.steps;
+    $('sequence-list').replaceChildren(...betaResult.steps.map((step, i) => betaRow(step, i, keyframes)));
+    $('planner-diagnostics').textContent = plannerReport(betaResult);
+    $('planner-debug').hidden = false;
+    $('playback-controls').hidden = false;
+  }
+  // Solve one plan's keyframes in the background (for an alternative beta).
+  async function ensureKeyframes(plan, stale) {
+    if (legacyBeta || physicsKeyframes.has(plan)) return true;
+    poseSolve = new AbortController();
+    const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
+    const solved = await ClimbGenPosePhysics.solveAsync(plan, anchors, { signal: poseSolve.signal, onProgress: (p) => solveProgress({ phase: 'solve', ...p }) });
+    poseSolve = null;
+    if (!solved || stale()) return false;
+    physicsKeyframes.set(plan, solved);
+    return true;
+  }
+  async function revealBeta() {
     if (!currentProblem) return;
+    if (poseSolve) { cancelPoseSolve(); return; } // the button cancels a running pose solve
     cancelAnimationFrame(betaFrame);
     const button = $('beta-button');
     button.disabled = true;
@@ -317,10 +416,14 @@
     $('beta-details').hidden = false;
     $('beta-status').textContent = 'SEARCHING CONTACT STATES';
     const revision = holdProfileRevision, problem = currentProblem;
-    Promise.resolve(problem.betaPlan || ClimbGenPlanner.planAsync(problem, holdMap, {
-      style: problem.style, movementIntent: problem.source.movementIntent,
-    })).then((result) => {
-      if (revision !== holdProfileRevision || problem !== currentProblem) return;
+    const stale = () => revision !== holdProfileRevision || problem !== currentProblem;
+    try {
+      // The physics pass compares several betas; plan a wider set if needed.
+      let result = problem.betaPlan;
+      if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
+        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
+      }
+      if (stale()) return;
       if (!result.ok) {
         button.disabled = false;
         button.textContent = 'Try beta search again';
@@ -328,16 +431,34 @@
         $('beta-note').textContent = result.reason;
         return;
       }
-      betaResult = result;
-      betaAlternatives = result.alternatives || [result];
+      problem.betaPlan = result;
+      let alternatives = result.alternatives || [result];
+      betaRanking = null;
+      if (!legacyBeta) {
+        const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
+        poseSolve = new AbortController();
+        button.disabled = false;
+        button.textContent = 'Cancel pose solve';
+        $('beta-status').textContent = 'SOLVING BODY POSES';
+        const startedAt = performance.now();
+        const solved = await ClimbGenPosePhysics.solveBestAsync(alternatives, anchors, { signal: poseSolve.signal, maxAlternatives: 6, onProgress: solveProgress });
+        poseSolve = null;
+        if (stale()) return;
+        if (!solved) {
+          button.disabled = false;
+          button.textContent = 'Reveal beta';
+          $('beta-status').textContent = 'POSE SOLVE CANCELLED';
+          return;
+        }
+        betaRanking = { ...solved, solveMs: performance.now() - startedAt };
+        // Show the betas in physics order; the winner's keyframes are solved.
+        alternatives = solved.ranked.map((r) => alternatives[r.index]);
+        physicsKeyframes.set(alternatives[0], solved.keyframes);
+      }
+      betaResult = alternatives[0];
+      betaAlternatives = alternatives;
       activeBetaIndex = 0;
-      $('playback-alternative').disabled = betaAlternatives.length < 2;
-      $('playback-alternative').textContent = betaAlternatives.length > 1 ? `Beta 1 / ${betaAlternatives.length} · next` : 'One beta found';
-      currentProblem.betaSteps = result.steps;
-      $('sequence-list').replaceChildren(...result.steps.map((step, i) => sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand')));
-      $('planner-diagnostics').textContent = JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', stability: 'heuristic estimate only', physical: 'unverified; no force, friction, grip, collision, or fall simulation' }, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, supportPolygonApproximation: result.initialPose.diagnostics.supportHull, approximateStabilityCost: result.diagnostics.maxEstimatedStabilityCost, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
-      $('planner-debug').hidden = false;
-      $('playback-controls').hidden = false;
+      showBeta();
       button.disabled = false;
       button.textContent = 'Replay beta';
       if (!$('tb2-view').hidden) playBeta(0);
@@ -345,13 +466,14 @@
         betaPaused = true;
         $('playback-toggle').textContent = 'Play';
       }
-    }).catch((error) => {
-      if (revision !== holdProfileRevision || problem !== currentProblem) return;
+    } catch (error) {
+      poseSolve = null;
+      if (stale()) return;
       console.error('ClimbGen beta playback failed', error);
       button.disabled = false;
       button.textContent = 'Replay beta';
       $('beta-status').textContent = 'Playback unavailable';
-    });
+    }
   }
   let betaTimeline = null;
   const timelines = new WeakMap();
@@ -390,7 +512,8 @@
     if (!resume || !betaTimeline) {
       if (!timelines.has(betaResult)) {
         const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-        timelines.set(betaResult, ClimbGenAnimation.create(betaResult, anchors));
+        timelines.set(betaResult, ClimbGenAnimation.create(betaResult, anchors,
+          legacyBeta ? { legacy: true } : { keyframes: physicsKeyframes.get(betaResult) }));
       }
       betaTimeline = timelines.get(betaResult);
       betaClock.reset(betaTimeline.segments[startIndex]?.start || 0);
@@ -429,14 +552,20 @@
     }
   });
   $('playback-replay').addEventListener('click', () => playBeta(0));
-  $('playback-alternative').addEventListener('click', () => {
-    if (betaAlternatives.length < 2) return;
-    activeBetaIndex = (activeBetaIndex + 1) % betaAlternatives.length;
-    betaResult = betaAlternatives[activeBetaIndex];
-    currentProblem.betaPlan = betaResult;
-    currentProblem.betaSteps = betaResult.steps;
-    $('playback-alternative').textContent = `Beta ${activeBetaIndex + 1} / ${betaAlternatives.length} · next`;
-    $('sequence-list').replaceChildren(...betaResult.steps.map((step, i) => sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand')));
+  $('playback-alternative').addEventListener('click', async () => {
+    if (betaAlternatives.length < 2 || poseSolve) return;
+    const index = (activeBetaIndex + 1) % betaAlternatives.length, plan = betaAlternatives[index];
+    const revision = holdProfileRevision, problem = currentProblem;
+    const stale = () => revision !== holdProfileRevision || problem !== currentProblem;
+    if (!physicsKeyframes.has(plan) && !legacyBeta) {
+      cancelAnimationFrame(betaFrame);
+      betaPaused = true;
+      $('playback-alternative').disabled = true;
+      if (!(await ensureKeyframes(plan, stale))) { $('playback-alternative').disabled = false; return; }
+    }
+    activeBetaIndex = index;
+    betaResult = plan;
+    showBeta();
     playBeta(0);
   });
   $('planner-debug').addEventListener('toggle', () => {
@@ -458,10 +587,12 @@
     const button = $('generate-button');
     if (generating || tb2Step !== 'name') return;
     if (!routeGenerator) { showLoadError(); return; }
+    cancelPoseSolve();
     generating = true;
     button.disabled = true;
     $('tb2-back').disabled = true;
     $('climb-name').readOnly = true;
+    $('generation-model').disabled = true;
     button.textContent = 'Generating…';
     $('tb2-generation-status').textContent = 'Finding a climb…';
     window.setTimeout(async () => {
@@ -470,13 +601,19 @@
         $('tb2-generation-status').textContent = '';
       } catch (error) {
         console.error('ClimbGen route generation failed', error);
-        $('tb2-generation-status').textContent = 'No reachable climb found. Try again or change the style or grade.';
+        $('tb2-generation-status').textContent = generationBackend && $('generation-model').value !== 'hybrid'
+          ? 'That model did not produce a reachable climb. Try again or choose RNN + diffusion.'
+          : 'No reachable climb found. Try again or change the style or grade.';
       } finally {
         generating = false;
         button.disabled = false;
         $('tb2-back').disabled = false;
         $('climb-name').readOnly = false;
+        $('generation-model').disabled = false;
         button.textContent = 'Generate climb';
+        const pending = afterGeneration;
+        afterGeneration = null;
+        pending?.();
       }
     }, 40);
   }
@@ -487,13 +624,35 @@
 
   function initHoldProfiles() {
     const storageKey = 'climbgen-reviewed-hold-directions-v1';
+    const Vectors = window.ClimbGenHoldVectors;
     let annotations = {};
+    let vectors = null;
     let status = '';
     try {
       const stored = localStorage.getItem(storageKey);
       if (stored) annotations = ClimbGenHoldProfiles.parseAnnotations(JSON.parse(stored));
     } catch (_) { status = 'Saved directions were unavailable; using original estimates.'; }
-    ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations);
+    const vectorsDisabled = () => { try { return localStorage.getItem(Vectors.DISABLED_KEY) === '1'; } catch (_) { return false; } };
+    // Force vectors: a copy saved by an earlier import or local load, else a
+    // bundled copy if one ships. The local file (fetched below) replaces both.
+    if (Vectors && !vectorsDisabled()) {
+      try {
+        const stored = localStorage.getItem(Vectors.STORAGE_KEY);
+        if (stored) vectors = Vectors.fromStorage(stored, holdMap);
+      } catch (_) { vectors = null; }
+      if (!vectors && Vectors.bundled()) {
+        try { vectors = Vectors.normalize(Vectors.bundled(), holdMap, 'vectors-bundled'); } catch (_) { vectors = null; }
+      }
+    }
+    const applyHoldData = () => ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations, vectors);
+    const sourceName = { 'vectors-local': 'local file', 'vectors-imported': 'imported file', 'vectors-bundled': 'bundled' };
+    const vectorStatus = () => vectors
+      ? `Force vectors: ${vectors.counts?.holds ?? Object.keys(vectors.byId).length} holds (${vectors.counts?.hand ?? '?'} hand / ${vectors.counts?.foot ?? '?'} foot) · ${sourceName[vectors.source] || vectors.source}.`
+      : 'No force vectors loaded; using screenshot direction estimates.';
+    const saveVectors = () => {
+      try { localStorage.setItem(Vectors.STORAGE_KEY, Vectors.toStorage(vectors)); localStorage.removeItem(Vectors.DISABLED_KEY); return true; } catch (_) { return false; }
+    };
+    applyHoldData();
     const select = $('hold-profile-select');
     for (const hold of holdMap.values()) {
       const option = document.createElement('option');
@@ -508,7 +667,10 @@
       crop.style.backgroundImage = `url("${atlas}")`;
       crop.style.backgroundPosition = `${-(profile.atlasIndex % 16) * 64}px ${-Math.floor(profile.atlasIndex / 16) * 64}px`;
       crop.setAttribute('aria-label', `Screenshot crop of hold #${hold.id}`);
-      $('hold-profile-info').textContent = `${profile.material} · ${profile.unknown ? 'direction unresolved' : profile.verified ? 'reviewed direction' : 'low-confidence direction estimate'}. No measured grip strength.`;
+      const compass = (v) => ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'][Math.round(((Math.atan2(v.x, v.y) * 180 / Math.PI + 360) % 360) / 22.5) % 16];
+      $('hold-profile-info').textContent = profile.source?.startsWith('vectors')
+        ? `${profile.material} · ${profile.kind === 'foot' ? 'foothold' : `${profile.gripType}, pull ${compass(profile.pull)}${profile.pull2 ? ` or ${compass(profile.pull2)}` : ''} ±${profile.toleranceDeg}°, relative strength ${profile.strength == null ? 'n/a' : profile.strength.toFixed(2)}`} (${profile.verified ? 'your tagged label' : 'guess'}).`
+        : `${profile.material} · ${profile.unknown ? 'direction unresolved' : profile.verified ? 'reviewed direction' : 'low-confidence direction estimate'}. No measured grip strength.`;
       const difficulty = hold.difficulty;
       const tiers = ['Easy','Intermediate','Advanced','Hard'];
       if (difficulty) $('hold-profile-info').textContent += ` Shape ${difficulty.shape}. Hand tier: ${difficulty.handTier == null ? 'unknown' : tiers[difficulty.handTier] + ' (chart-derived)'}.` ;
@@ -516,6 +678,7 @@
     };
     const refresh = () => {
       holdProfileRevision++;
+      cancelPoseSolve();
       cancelAnimationFrame(betaFrame);
       betaResult = null; betaAlternatives = []; currentPose = null;
       if (currentProblem) {
@@ -541,11 +704,19 @@
         if (file.size > 2000000) throw new Error('Direction JSON is too large.');
         const document = JSON.parse(await file.text());
         if (generating) throw new Error('Wait for generation to finish before importing directions.');
-        annotations = ClimbGenHoldProfiles.parseAnnotations(document);
-        ClimbGenHoldProfiles.apply(holdMap, window.CLIMBGEN_HOLD_PROFILES, annotations);
-        let saved = true;
-        try { localStorage.setItem(storageKey, JSON.stringify({ layout_id: 10, reviewed_annotations: annotations })); } catch (_) { saved = false; }
-        $('hold-profile-status').textContent = `Imported ${Object.keys(annotations).length} annotations${saved ? '.' : ' for this session; browser storage unavailable.'}`;
+        if (Vectors?.isVectorDocument(document)) {
+          // A force-vector file (local/hold_vectors/tb2_mirror_force_vectors.json).
+          vectors = Vectors.normalize(document, holdMap, 'vectors-imported');
+          applyHoldData();
+          const saved = saveVectors();
+          $('hold-profile-status').textContent = `Imported force vectors. ${vectorStatus()}${saved ? '' : ' Saved for this session only; browser storage unavailable.'}`;
+        } else {
+          annotations = ClimbGenHoldProfiles.parseAnnotations(document);
+          applyHoldData();
+          let saved = true;
+          try { localStorage.setItem(storageKey, JSON.stringify({ layout_id: 10, reviewed_annotations: annotations })); } catch (_) { saved = false; }
+          $('hold-profile-status').textContent = `Imported ${Object.keys(annotations).length} annotations${saved ? '.' : ' for this session; browser storage unavailable.'}`;
+        }
         refresh();
       } catch (error) { $('hold-profile-status').textContent = error.message; }
       event.target.value = '';
@@ -554,314 +725,40 @@
       if (generating) return;
       annotations = {};
       try { localStorage.removeItem(storageKey); } catch (_) {}
-      ClimbGenHoldProfiles.apply(holdMap);
-      $('hold-profile-status').textContent = 'Using original screenshot estimates.';
+      applyHoldData();
+      $('hold-profile-status').textContent = `Removed reviewed annotations. ${vectorStatus()}`;
       refresh();
     });
-    $('hold-profile-status').textContent = status || `498 mapped holds · ${Object.keys(annotations).length} annotations applied.`;
+    $('hold-vectors-forget')?.addEventListener('click', () => {
+      if (generating) return;
+      vectors = null;
+      try { localStorage.removeItem(Vectors.STORAGE_KEY); localStorage.setItem(Vectors.DISABLED_KEY, '1'); } catch (_) {}
+      applyHoldData();
+      $('hold-profile-status').textContent = 'Force vectors removed; the local file will not auto-load until you import vectors again.';
+      refresh();
+    });
+    $('hold-profile-status').textContent = status || `498 mapped holds · ${Object.keys(annotations).length} annotations applied. ${vectorStatus()}`;
     preview();
-  }
-
-  function initPhotoBuilder() {
-    const main = document.querySelector('main.page');
-    if (!main) return;
-    main.insertAdjacentHTML('beforeend', `
-      <section id="photo-view" class="app-view" hidden>
-      <button id="photo-home" class="back-home" type="button">← All tools</button>
-      <section class="photo-builder" aria-labelledby="photo-builder-title">
-        <div class="photo-builder-heading"><div><p class="eyebrow">EXPERIMENTAL TOOL</p><h2 id="photo-builder-title">Build a sequence on your wall</h2><p>Upload a wall photo, mark holds, choose a start, then explore next-hold suggestions.</p></div><span class="photo-angle">PHOTO MODE</span></div>
-        <div class="photo-builder-controls"><label class="photo-upload">Choose wall photo<input id="photo-file" type="file" accept="image/*" /></label><div class="photo-tools"><button type="button" id="photo-detect" class="photo-tool photo-detect" disabled>Scan wall holds</button><button type="button" id="photo-calibrate-mode" class="photo-tool">Mark wall corners</button><button type="button" id="photo-mark-mode" class="photo-tool active">Add missed holds</button><button type="button" id="photo-remove-mode" class="photo-tool">Remove false marks</button><button type="button" id="photo-start-mode" class="photo-tool">Select start</button><button type="button" id="photo-reset-plane" class="photo-tool" disabled>Reset corners</button><button type="button" id="photo-undo" class="photo-tool" disabled>Undo</button><button type="button" id="photo-clear" class="photo-tool">Clear holds</button></div></div>
-        <div class="photo-analysis" aria-label="Photo analysis status"><div><span>WALL PLANE</span><b id="photo-plane-status">Not calibrated</b></div><div><span>USER-SET WALL ANGLE</span><b id="photo-angle-status">Unknown</b></div><div><span>HOLD DETECTION</span><b id="photo-detection-status">Waiting for photo</b></div><p id="photo-analysis-note">The uploaded photo stays in this browser. For cleaner results, mark the four wall corners; detection will ignore everything outside that wall. Local contrast and color segmentation proposes hold outlines, which still need review.</p></div>
-        <div class="photo-angle-control"><label for="photo-wall-type">Wall angle</label><select id="photo-wall-type"><option value="unknown">Unknown</option><option value="-10">Slab (approx.)</option><option value="0">Vertical</option><option value="40">Overhang (approx.)</option></select><label for="photo-wall-angle">Known degrees from vertical</label><input id="photo-wall-angle" type="number" min="-20" max="70" step="1" placeholder="Optional" /></div>
-        <p id="photo-status" class="photo-status" aria-live="polite">Choose a photo to begin. Your image stays in this browser session.</p>
-        <div class="photo-workspace"><div class="photo-preview"><div id="photo-stage" class="photo-stage"><img id="photo-image" alt="Uploaded climbing wall" hidden /><svg id="photo-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Clickable photo hold annotations"></svg><div id="photo-empty" class="photo-empty">Your wall photo will appear here</div></div></div><aside class="photo-sequence"><div class="photo-sequence-top"><h3>Sequence</h3><button type="button" id="photo-suggest" class="photo-suggest" disabled>Suggest next holds</button></div><ol id="photo-sequence-list"><li class="photo-sequence-empty">Select one marked hold as the start.</li></ol><div id="photo-choices" class="photo-choices"></div><p class="photo-disclaimer">Suggestions use marked photo positions and simple distance/progress heuristics. They are not generated by a trained photo model and do not verify reachability, hold quality, or safety.</p></aside></div>
-      </section>
-      </section>`);
-
-    const file = $('photo-file'), image = $('photo-image'), overlay = $('photo-overlay');
-    const stage = $('photo-stage'), status = $('photo-status'), suggest = $('photo-suggest');
-    const sequenceList = $('photo-sequence-list'), choices = $('photo-choices');
-    const wallType = $('photo-wall-type'), wallAngle = $('photo-wall-angle');
-    const holds = [], corners = [];
-    let sequence = [], mode = 'mark', objectUrl = null, finished = null, homography = null, detecting = false;
-    const cornerNames = ['top-left', 'top-right', 'bottom-right', 'bottom-left'];
-    function solveLinear(matrix, rhs) {
-      const a = matrix.map((row, i) => [...row, rhs[i]]);
-      for (let col = 0; col < a.length; col++) {
-        let pivot = col;
-        for (let row = col + 1; row < a.length; row++) if (Math.abs(a[row][col]) > Math.abs(a[pivot][col])) pivot = row;
-        if (Math.abs(a[pivot][col]) < 1e-9) return null;
-        [a[col], a[pivot]] = [a[pivot], a[col]];
-        const scale = a[col][col];
-        for (let j = col; j <= a.length; j++) a[col][j] /= scale;
-        for (let row = 0; row < a.length; row++) {
-          if (row === col) continue;
-          const factor = a[row][col];
-          for (let j = col; j <= a.length; j++) a[row][j] -= factor * a[col][j];
-        }
-      }
-      return a.map((row) => row[a.length]);
-    }
-    function pointInImage(p) { return Number.isFinite(p?.x) && Number.isFinite(p?.y) && p.x >= 0 && p.x <= 100 && p.y >= 0 && p.y <= 100; }
-    function quadrilateralIsValid(points) {
-      if (points.length !== 4 || !points.every(pointInImage)) return false;
-      const cross = (a, b, c) => (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-      const signs = points.map((p, i) => Math.sign(cross(p, points[(i + 1) % 4], points[(i + 2) % 4])));
-      const area = Math.abs(points.reduce((sum, p, i) => sum + p.x * points[(i + 1) % 4].y - points[(i + 1) % 4].x * p.y, 0)) / 2;
-      return area >= 350 && signs.every((sign) => sign !== 0 && sign === signs[0]);
-    }
-    function makeHomography(points) {
-      const dest = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }];
-      const matrix = [], rhs = [];
-      points.forEach((p, i) => {
-        const { x: u, y: v } = dest[i];
-        matrix.push([p.x, p.y, 1, 0, 0, 0, -u * p.x, -u * p.y]); rhs.push(u);
-        matrix.push([0, 0, 0, p.x, p.y, 1, -v * p.x, -v * p.y]); rhs.push(v);
+    // On this machine, pick up the git-ignored local vector file. Elsewhere
+    // (GitHub Pages, file://) fetchLocal resolves to null without a request.
+    if (Vectors && !vectorsDisabled()) {
+      Vectors.fetchLocal().then((doc) => {
+        if (!doc) return;
+        let loaded;
+        try { loaded = Vectors.normalize(doc, holdMap, 'vectors-local'); }
+        catch (error) { $('hold-profile-status').textContent = `Local force vectors ignored: ${error.message}`; return; }
+        // Already applied from the saved copy: nothing to replan.
+        if (vectors && Vectors.toStorage(vectors) === Vectors.toStorage(loaded)) return;
+        const install = () => {
+          vectors = loaded;
+          applyHoldData();
+          saveVectors();
+          $('hold-profile-status').textContent = `${Object.keys(annotations).length} annotations applied. ${vectorStatus()}`;
+          refresh();
+        };
+        if (generating) afterGeneration = install; else install();
       });
-      const h = solveLinear(matrix, rhs);
-      if (!h) return null;
-      return (p) => {
-        const denominator = h[6] * p.x + h[7] * p.y + 1;
-        if (Math.abs(denominator) < 1e-8) return null;
-        const x = (h[0] * p.x + h[1] * p.y + h[2]) / denominator;
-        const y = (h[3] * p.x + h[4] * p.y + h[5]) / denominator;
-        return Number.isFinite(x) && Number.isFinite(y) ? { x: Math.max(0, Math.min(100, x)), y: Math.max(0, Math.min(100, y)) } : null;
-      };
     }
-    function updatePlaneStatus() {
-      $('photo-reset-plane').disabled = corners.length === 0;
-      const angle = Number(wallAngle.value);
-      const categoryAngle = wallType.value === 'unknown' ? null : Number(wallType.value);
-      const selectedAngle = wallAngle.value.trim() !== '' && Number.isFinite(angle) ? angle : categoryAngle;
-      $('photo-angle-status').textContent = selectedAngle == null ? 'Unknown' : `${selectedAngle}° ${selectedAngle > 0 ? 'overhang' : selectedAngle < 0 ? 'slab' : 'vertical'}`;
-      if (homography) {
-        $('photo-plane-status').textContent = 'Rectified from 4 corners';
-        $('photo-analysis-note').textContent = 'Detection is restricted to the four marked wall corners. Hold positions are perspective-rectified; physical wall angle and scale remain unknown. Review each outline and correct it as needed.';
-      } else {
-        $('photo-plane-status').textContent = corners.length ? `${corners.length}/4 corners marked` : 'Not calibrated';
-        $('photo-analysis-note').textContent = 'For cleaner detection, mark the four wall corners; the next scan ignores everything outside that wall. Local contrast and color segmentation proposes hold outlines; review them, remove false marks, and add missed holds. Calibration corrects perspective but does not estimate physical wall inclination or distance.';
-      }
-    }
-    const setMode = (next) => {
-      mode = next;
-      $('photo-calibrate-mode').classList.toggle('active', mode === 'calibrate');
-      $('photo-mark-mode').classList.toggle('active', mode === 'mark');
-      $('photo-remove-mode').classList.toggle('active', mode === 'remove');
-      $('photo-start-mode').classList.toggle('active', mode === 'start');
-      stage.classList.toggle('photo-remove-mode', mode === 'remove');
-      status.textContent = mode === 'calibrate'
-        ? `Tap wall corners in order: ${cornerNames[corners.length] || 'calibration complete'}.`
-        : mode === 'mark' ? 'Tap the center of any missed hold to add it.'
-          : mode === 'remove' ? 'Tap a false detected hold to remove it.'
-            : 'Tap one detected hold to select the start.';
-    };
-    const draw = () => {
-      overlay.replaceChildren();
-      if (corners.length) {
-        const polyline = svgEl('polyline', { points: [...corners.map((p) => `${p.x},${p.y}`), ...(homography ? [`${corners[0].x},${corners[0].y}`] : [])].join(' '), class: 'photo-plane-outline' });
-        overlay.append(polyline);
-        corners.forEach((corner, index) => {
-          const dot = svgEl('circle', { cx: corner.x, cy: corner.y, r: 1.7, class: 'photo-corner-dot' });
-          const label = svgEl('text', { x: corner.x, y: corner.y - 2, class: 'photo-corner-label', 'text-anchor': 'middle', 'pointer-events': 'none' });
-          label.textContent = String(index + 1);
-          overlay.append(dot, label);
-        });
-      }
-      holds.forEach((hold, index) => {
-        const routeClass = `${sequence.includes(index) ? ' in-sequence' : ''}${sequence[0] === index ? ' photo-start-dot' : ''}${index === finished ? ' photo-finish-dot' : ''}${hold.source === 'auto' ? ' auto-detected' : ' manual'}`;
-        if (Array.isArray(hold.polygon) && hold.polygon.length >= 3) {
-          const points = hold.polygon.map((point) => `${point.x},${point.y}`).join(' ');
-          const shadow = svgEl('polygon', { points, class: `photo-hold-outline-shadow${routeClass}`, 'data-index': index });
-          const outline = svgEl('polygon', { points, class: `photo-hold-outline${routeClass}`, 'data-index': index });
-          overlay.append(shadow, outline);
-        } else {
-          const circle = svgEl('circle', { cx: hold.x, cy: hold.y, r: 2, class: `photo-hold-dot${routeClass}`, 'data-index': index });
-          overlay.append(circle);
-        }
-      });
-      sequenceList.replaceChildren();
-      if (!sequence.length) {
-        const empty = document.createElement('li'); empty.className = 'photo-sequence-empty'; empty.textContent = 'Select one marked hold as the start.'; sequenceList.append(empty);
-      } else sequence.forEach((index, i) => {
-        const li = document.createElement('li');
-        li.innerHTML = `<span>${i === 0 ? 'START' : index === finished ? 'FINISH' : `MOVE ${i}`}</span><b>Hold ${index + 1}</b><button type="button" aria-label="Remove hold ${index + 1}" data-remove="${i}">×</button>`;
-        sequenceList.append(li);
-      });
-      sequenceList.querySelectorAll('[data-remove]').forEach((button) => button.addEventListener('click', () => {
-        const index = Number(button.dataset.remove);
-        if (index === 0) sequence = [];
-        else sequence.splice(index);
-        if (!sequence.includes(finished)) finished = null;
-        choices.replaceChildren(); draw();
-      }));
-      $('photo-undo').disabled = holds.length === 0 || detecting;
-      $('photo-detect').disabled = image.hidden || detecting;
-      $('photo-detect').textContent = detecting ? 'Scanning…' : 'Scan wall holds';
-      suggest.disabled = !sequence.length || holds.length < 2 || finished != null;
-      suggest.textContent = finished == null ? 'Suggest next holds' : 'Sequence finished';
-      updatePlaneStatus();
-    };
-    file.addEventListener('change', () => {
-      const selected = file.files?.[0];
-      if (!selected) return;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      objectUrl = URL.createObjectURL(selected);
-      image.onload = () => {
-        image.hidden = false; $('photo-empty').hidden = true; stage.classList.add('has-photo');
-        status.textContent = 'Photo loaded locally. Mark the four wall corners; hold detection will run inside that area.';
-        $('photo-detection-status').textContent = 'Mark wall corners';
-        setMode('calibrate');
-        draw();
-      };
-      image.onerror = () => { status.textContent = 'That image could not be opened. Choose another photo.'; };
-      image.src = objectUrl;
-      holds.length = 0; corners.length = 0; homography = null; sequence = []; finished = null; setMode('mark'); choices.replaceChildren(); draw();
-    });
-    overlay.addEventListener('click', (event) => {
-      if (!image.src || image.hidden) return;
-      const rect = overlay.getBoundingClientRect();
-      const x = Math.max(0, Math.min(100, (event.clientX - rect.left) / rect.width * 100));
-      const y = Math.max(0, Math.min(100, (event.clientY - rect.top) / rect.height * 100));
-      if (mode === 'calibrate') {
-        if (corners.length >= 4) { status.textContent = 'Wall plane calibrated. Reset corners to mark them again.'; return; }
-        corners.push({ x, y });
-        if (corners.length === 4) {
-          if (!quadrilateralIsValid(corners)) {
-            corners.pop();
-            status.textContent = 'Those corners do not form a usable convex wall outline. Tap the fourth corner again.';
-          } else {
-            homography = makeHomography(corners);
-            if (!homography) { corners.pop(); status.textContent = 'Could not solve that wall outline. Tap the fourth corner again.'; }
-            else { status.textContent = 'Wall plane marked. Re-scanning inside its four corners…'; setMode('mark'); autoDetectHolds(); }
-          }
-        } else status.textContent = `Corner ${corners.length} marked. Next: ${cornerNames[corners.length]}.`;
-      } else if (mode === 'mark') {
-        holds.push({ x, y, source: 'manual' });
-        status.textContent = `${holds.length} hold${holds.length === 1 ? '' : 's'} marked.`;
-      } else {
-        const mark = event.target.closest('[data-index]');
-        if (!mark) { status.textContent = mode === 'remove' ? 'Tap a hold outline to remove it.' : 'Tap one hold outline to select the start.'; return; }
-        const index = Number(mark.dataset.index);
-        if (mode === 'remove') {
-          removeHold(index);
-          status.textContent = 'Hold mark removed. Select another false mark or switch modes.';
-          draw();
-          return;
-        }
-        sequence = [index]; finished = null; choices.replaceChildren();
-        status.textContent = `Hold ${sequence[0] + 1} selected as the start.`;
-      }
-      draw();
-    });
-    $('photo-calibrate-mode').addEventListener('click', () => { if (!image.src || image.hidden) { status.textContent = 'Choose a wall photo before calibrating its plane.'; return; } if (corners.length >= 4) { status.textContent = 'Reset the corners to calibrate again.'; return; } setMode('calibrate'); });
-    $('photo-mark-mode').addEventListener('click', () => setMode('mark'));
-    $('photo-remove-mode').addEventListener('click', () => setMode('remove'));
-    $('photo-start-mode').addEventListener('click', () => setMode('start'));
-    $('photo-reset-plane').addEventListener('click', () => { corners.length = 0; homography = null; choices.replaceChildren(); draw(); setMode('calibrate'); });
-    const clearSuggestions = () => { choices.replaceChildren(); };
-    const updateAngle = () => { clearSuggestions(); updatePlaneStatus(); };
-    wallType.addEventListener('change', updateAngle);
-    wallAngle.addEventListener('input', updateAngle);
-    function removeHold(index) {
-      if (index < 0 || index >= holds.length) return;
-      holds.splice(index, 1);
-      const routePosition = sequence.indexOf(index);
-      if (routePosition >= 0) {
-        sequence = sequence.slice(0, routePosition);
-        finished = null;
-      } else {
-        sequence = sequence.map((value) => value > index ? value - 1 : value);
-        if (finished === index) finished = null;
-        else if (finished > index) finished--;
-      }
-      choices.replaceChildren();
-    }
-    async function autoDetectHolds() {
-      if (!image.src || image.hidden) return;
-      if (corners.length !== 4) {
-        $('photo-detection-status').textContent = 'Mark wall corners first';
-        status.textContent = 'Tap Mark wall corners and select the four wall corners in order. The scan will ignore everything outside the wall.';
-        setMode('calibrate');
-        return;
-      }
-      const detector = window.ClimbGenPhotoDetector;
-      if (!detector?.detect) {
-        $('photo-detection-status').textContent = 'Detector unavailable';
-        status.textContent = 'Automatic hold detection is unavailable in this build. Add missed holds manually.';
-        return;
-      }
-      detecting = true;
-      $('photo-detect').disabled = true;
-      $('photo-detect').textContent = 'Scanning…';
-      $('photo-detection-status').textContent = 'Detecting on device…';
-      status.textContent = 'Scanning the photo for hold outlines…';
-      try {
-        const result = await detector.detect(image, { maxCandidates: 220, maxSide: 720, minConfidence: 0.42, wallPolygon: corners.length === 4 ? corners : undefined });
-        const detected = Array.isArray(result?.candidates) ? result.candidates
-          : Array.isArray(result?.holds) ? result.holds
-            : Array.isArray(result) ? result : [];
-        const autoHolds = detected.filter((hold) => Number.isFinite(Number(hold.x)) && Number.isFinite(Number(hold.y)))
-          .map((hold) => ({ ...hold, x: Math.max(0, Math.min(100, Number(hold.x))), y: Math.max(0, Math.min(100, Number(hold.y))), source: 'auto' }));
-        const manualHolds = holds.filter((hold) => hold.source !== 'auto');
-        holds.splice(0, holds.length, ...manualHolds, ...autoHolds);
-        sequence = [];
-        finished = null;
-        choices.replaceChildren();
-        if (!autoHolds.length) {
-          $('photo-detection-status').textContent = 'No holds found';
-          status.textContent = 'No hold candidates were found. Add holds manually or try a clearer, straighter-on photo.';
-        } else {
-          const confidenceValues = autoHolds.map((hold) => Number(hold.confidence)).filter(Number.isFinite);
-          const average = confidenceValues.length ? confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length : null;
-          $('photo-detection-status').textContent = `${autoHolds.length} candidates${result?.method ? ` · ${result.method}` : ''}`;
-          status.textContent = `Outlined ${autoHolds.length} hold candidates${average == null ? '' : ` · ${Math.round(average * 100)}% score`} inside the marked wall. Remove false outlines or add missed holds. Detection runs locally with image contrast and color boundaries; it is not yet a trained climbing-wall model.${result?.note ? ` ${result.note}` : ''}`;
-        }
-      } catch (error) {
-        $('photo-detection-status').textContent = 'Detection failed';
-        status.textContent = `Could not detect holds in this image. Add holds manually or choose another photo.${error?.message ? ` (${error.message})` : ''}`;
-      } finally {
-        detecting = false;
-        draw();
-      }
-    }
-    $('photo-detect').addEventListener('click', autoDetectHolds);
-    $('photo-undo').addEventListener('click', () => {
-      const removed = holds.length - 1;
-      holds.pop(); sequence = sequence.filter((index) => index !== removed); if (!sequence.includes(finished)) finished = null; choices.replaceChildren(); draw();
-    });
-    $('photo-clear').addEventListener('click', () => { holds.length = 0; sequence = []; finished = null; choices.replaceChildren(); draw(); status.textContent = image.hidden ? 'Choose a photo to begin. Your image stays in this browser session.' : 'Annotations cleared. Mark holds on the photo.'; });
-    suggest.addEventListener('click', () => {
-      if (!sequence.length) return;
-      if (!window.ClimbGenPhotoSuggestions?.suggest) {
-        choices.textContent = 'The photo suggestion engine did not load. Reload the page and try again.';
-        return;
-      }
-      const suggestionHolds = homography ? holds.map((p) => homography(p) || p) : holds;
-      const typedAngle = Number(wallAngle.value);
-      const categoryAngle = wallType.value === 'unknown' ? null : Number(wallType.value);
-      const wallAngleDeg = wallAngle.value.trim() !== '' && Number.isFinite(typedAngle) ? typedAngle : categoryAngle;
-      const result = window.ClimbGenPhotoSuggestions.suggest({ holds: suggestionHolds, sequence, data: dataset, count: 4, normalizedWall: Boolean(homography), wallAngleDeg });
-      const candidates = result.suggestions || [];
-      choices.replaceChildren();
-      if (!candidates.length) { choices.textContent = result.reason || 'No next holds available. Mark more holds or undo a move.'; return; }
-      const heading = document.createElement('p'); heading.className = 'photo-choice-label'; heading.textContent = 'PICK A NEXT HOLD'; choices.append(heading);
-      candidates.forEach((candidate, rank) => {
-        const button = document.createElement('button'); button.type = 'button'; button.className = 'photo-choice';
-        const kind = candidate.kind === 'finish' ? 'FINISH OPTION' : `OPTION ${rank + 1}`;
-        button.innerHTML = `<span>${kind}</span><b>Hold ${candidate.index + 1}</b><small>${candidate.rationale} · score ${candidate.score}</small>`;
-        button.addEventListener('click', () => {
-          sequence.push(candidate.index);
-          if (candidate.kind === 'finish') finished = candidate.index;
-          choices.replaceChildren(); draw();
-          status.textContent = finished == null
-            ? `Hold ${candidate.index + 1} added. Suggestions now use the end of your current sequence.`
-            : `Finish set at hold ${candidate.index + 1}. Remove it from the sequence or choose a new start to continue.`;
-        });
-        choices.append(button);
-      });
-      const priorSource = result.prior?.source === 'TB2 community route geometry' ? 'ranked with TB2 route geometry as a movement prior' : 'ranked with the geometric fallback';
-      status.textContent = `Ranked ${candidates.length} possible next holds from the last selected contact, ${priorSource}.`;
-    });
   }
 
   function setActiveView(view) {
@@ -875,24 +772,19 @@
     }
     $('home-screen').hidden = view !== 'home';
     $('tb2-view').hidden = view !== 'tb2';
-    $('photo-view').hidden = view !== 'photo';
     $('analysis-view').hidden = view !== 'analysis';
     const context = $('context-tag');
     context.hidden = view === 'home';
-    context.textContent = {tb2:'TENSION BOARD 2 · 40° MIRROR', photo:'PHOTO WALL · LOCAL', analysis:'TB2 CLIMB ANALYSIS'}[view] || '';
+    context.textContent = {tb2:'TENSION BOARD 2 · 40° MIRROR', analysis:'TB2 CLIMB ANALYSIS'}[view] || '';
     if (view === 'tb2') showTB2Step(tb2Step);
-    if (view === 'photo') $('photo-file').focus({ preventScroll: true });
     if (view === 'analysis') analysisView?.open();
   }
 
   $('brand-home').addEventListener('click', (event) => { event.preventDefault(); setActiveView('home'); });
   $('home-tb2').addEventListener('click', () => setActiveView('tb2'));
-  $('home-photo').addEventListener('click', () => setActiveView('photo'));
   $('home-analysis').addEventListener('click', () => setActiveView('analysis'));
   $('analysis-home').addEventListener('click', () => setActiveView('home'));
-  initPhotoBuilder();
   $('tb2-home').addEventListener('click', () => setActiveView('home'));
-  $('photo-home').addEventListener('click', () => setActiveView('home'));
   setActiveView('home');
   $('tb2-settings').addEventListener('submit', event => {
     event.preventDefault();

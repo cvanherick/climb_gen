@@ -550,11 +550,37 @@
       const rng = randomFrom(hash(`${salt}|${request.name}|${request.grade}|${style}|${request.sequence}|phrase`));
       const movementIntent = request.movementIntent || choosePhrase(style, rng);
       const grade = !request.grade || request.grade === 'any' ? grades[Math.floor(rng() * grades.length)] : request.grade;
+      const modelSignatures = new Set();
+      const modelCandidates = [];
+      for (const record of config.modelCandidates || []) {
+        if (!['rnn', 'diffusion'].includes(record.model) || !Array.isArray(record.holds)) continue;
+        const holds = record.holds;
+        if (holds.some(pair => !Array.isArray(pair) || pair.length !== 2
+          || !placements.has(String(pair[0])) || !Object.values(roles).includes(pair[1]))
+          || new Set(holds.map(([id]) => String(id))).size !== holds.length || !assess(holds, placements).ok) continue;
+        if (style === 'dynamic' && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
+        const key = handSignature(holds, mirror);
+        if (fingerprints.has(hash(key)) || sourceHands.has(key) || seenHands.has(key) || modelSignatures.has(key)
+          || sourceSubsets.has(key) || oneHandRemoved(holds, mirror).some(subset =>
+            sourceSubsets.has(subset) || sourceHands.has(subset))) continue;
+        modelSignatures.add(key);
+        modelCandidates.push({
+          holds, grade, signature: signature(holds), generatedOnDemand: true,
+          evaluation: evaluator?.score(holds, placements, grade) || null,
+          source: { grade, style, movementIntent, gradeConditioned: true, templateKind: record.model, model: record.model },
+        });
+      }
+      const modelChecks = modelCandidates.slice(0, checks);
+      const localChecks = config.requireModel ? 0 : checks;
       let best = null, playableCount = 0;
-      for (let attempt = 0; attempt < checks; attempt++) {
-        const candidate = generate({ ...request, grade, movementIntent, sequence: Number(request.sequence || 0) * checks + attempt },
-          { composeLine: attempt < Math.ceil(checks * .7), rememberResult: false });
-        config.onProgress?.(attempt + 1, checks);
+      for (let attempt = 0; attempt < modelChecks.length + localChecks; attempt++) {
+        const live = attempt < modelChecks.length;
+        if (attempt === modelChecks.length && best) break;
+        const localAttempt = attempt - modelChecks.length;
+        const candidate = live ? modelChecks[attempt] : generate({
+          ...request, grade, movementIntent, sequence: Number(request.sequence || 0) * checks + localAttempt,
+        }, { composeLine: localAttempt < Math.ceil(checks * .7), rememberResult: false });
+        config.onProgress?.(attempt + 1, modelChecks.length + localChecks);
         let betaPlan = await validate(candidate, attempt);
         if (betaPlan?.ok) {
           const betas = betaPlan.alternatives?.length ? betaPlan.alternatives : [betaPlan];
@@ -581,6 +607,10 @@
         }
       }
       if (best) {
+        if (best.source.model) {
+          seen.add(best.signature);
+          seenHands.add(handSignature(best.holds, mirror));
+        }
         remember(best);
         return best;
       }

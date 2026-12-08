@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./styles.css?v=8bfb4b074f86" />
+    <link rel="stylesheet" href="./styles.css?v=58228556cdb8" />
   </head>
   <body>
     <div class="app-shell">
@@ -22,7 +22,6 @@
           <div class="home-intro"><h1 id="home-title">Where are you<br /><em>climbing?</em></h1></div>
           <div class="home-options">
             <button id="home-tb2" class="home-choice" type="button"><span class="home-choice-detail">40° · Mirror</span><strong>Tension Board 2</strong><small>Generate a problem by grade and style, then watch the beta.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
-            <button id="home-photo" class="home-choice photo" type="button"><strong>Upload a wall photo</strong><small>Detect holds, choose a start, and build a sequence.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
             <button id="home-analysis" class="home-choice analysis-entry" type="button"><span class="home-choice-detail">40° · Mirror</span><strong>TB2 Climb Analysis</strong><small>Upload a climbing video to analyze your movement, estimated forces, center of mass, and technique.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
           </div>
         </section>
@@ -47,6 +46,11 @@
               <h1 id="tb2-name-title">Name your climb</h1>
               <p id="tb2-selection" class="tb2-step-copy"></p>
               <label><span>Climb name <small>Optional</small></span><input id="climb-name" type="text" maxlength="32" placeholder="e.g. Moonshot" autocomplete="off" /></label>
+              <label id="generation-model-field" hidden>Generator <select id="generation-model">
+                <option value="hybrid">RNN + diffusion</option>
+                <option value="rnn">RNN</option>
+                <option value="diffusion">Diffusion</option>
+              </select></label>
               <button id="generate-button" class="generate-button" type="submit">Generate climb</button>
             </form>
             <p id="tb2-generation-status" class="tb2-step-copy" role="status"></p>
@@ -89,8 +93,9 @@
               <label><input id="hold-vectors" type="checkbox" /> Show route pull directions</label>
               <label>Inspect hold <select id="hold-profile-select"></select></label>
               <div class="hold-profile-preview"><div id="hold-profile-crop" role="img" aria-label="Screenshot crop of selected hold"></div><p id="hold-profile-info"></p></div>
-              <label>Import reviewed directions <input id="hold-profile-import" type="file" accept=".json,application/json" /></label>
+              <label>Import reviewed directions or force vectors <input id="hold-profile-import" type="file" accept=".json,application/json" /></label>
               <button id="hold-profile-reset" type="button">Use original estimates</button>
+              <button id="hold-vectors-forget" type="button">Forget force vectors</button>
               <p id="hold-profile-status" role="status"></p>
             </details>
             <div class="board-caption"><span><i class="legend-hold start"></i> Start</span><span><i class="legend-hold hand"></i> Hand</span><span><i class="legend-hold foot"></i> Foot</span><span><i class="legend-hold finish"></i> Finish</span></div>
@@ -230,7 +235,7 @@
       </main>
     </div>
     <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-geometry.js?v=363739a5346e"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-route-evaluator.js?v=bed2267ea39e"></script>
-    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=395fc2c9ba81"></script><script src="./route_evaluator.js?v=ef37ab0bd574"></script><script src="./route_generator.js?v=f9d5f70f5a84"></script><script src="./ik.js?v=2a01fa69da48"></script><script src="./animation.js?v=64004cf411d2"></script><script src="./board_3d.js?v=42e2718aa1bd"></script><script src="./planner.js?v=b05dc0161951"></script><script src="./photo_suggestions.js?v=f25a2f44be71"></script><script src="./photo_hold_detector.js?v=247180338f1a"></script>
+    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=e35f78f08838"></script><script src="./route_evaluator.js?v=ef37ab0bd574"></script><script src="./route_generator.js?v=ba2072c53085"></script><script src="./ik.js?v=9067a9b9a68f"></script><script src="./pose_physics.js?v=bfce27fd501f"></script><script src="./animation.js?v=1e452a073556"></script><script src="./board_3d.js?v=42e2718aa1bd"></script><script src="./planner.js?v=131733fab0c2"></script>
     <script src="./analysis/video_player.js?v=c27b3d8016c0"></script>
     <script src="./analysis/calibration.js?v=87257e00af90"></script>
     <script src="./analysis/analysis_model.js?v=0f1321f5d91d"></script>
@@ -239,6 +244,6 @@
     <script src="./analysis/feedback_engine.js?v=25bf80efe59a"></script>
     <script src="./analysis/pose_tracker.js?v=995862350e1c"></script>
     <script src="./analysis/analysis_ui.js?v=82ca38b1e45d"></script>
-    <script src="./app.js?v=3af8d798d6e5"></script>
+    <script src="./app.js?v=1dd0281e353f"></script>
   </body>
 </html>

@@ -81,7 +81,7 @@ test('pause, speed changes and background delays preserve playback time', () => 
   assert.equal(clock.tick(20000), 255, 'background tabs must not jump ahead seconds');
 });
 
-test('a hand reach loads a shoe before release, and a foot lifts between raised hold surfaces', () => {
+test('a hand reach shifts weight off the hand before release, and a foot lifts between raised hold surfaces', () => {
   const wall = {
     lh: { x: -14, y: 75 }, rh: { x: 12, y: 74 }, lf: { x: -12, y: 10 },
     rf: { x: 13, y: 12 }, nextHand: { x: 21, y: 82 }, nextFoot: { x: -5, y: 23 },
@@ -89,38 +89,36 @@ test('a hand reach loads a shoe before release, and a foot lifts between raised 
   const initial = { leftHand: 'lh', rightHand: 'rh', leftFoot: 'lf', rightFoot: 'rf' };
   const hand = { ...initial, rightHand: 'nextHand' }, foot = { ...hand, leftFoot: 'nextFoot' };
   const depths = { lh: 1.2, rh: 1.8, lf: 0.8, rf: 0.9, nextHand: 2.4, nextFoot: 1.4 };
-  // Identical endpoint torsos isolate the deliberate in-between movement.
   const stance = { x: 0, y: 38, theta: 0, hipTheta: 0 };
   const pose = contacts => IK.poseAt(stance, contacts, wall);
   const raised = Object.fromEntries(Object.entries(wall).map(([key, p]) => [key, { ...p, z: depths[key] }]));
-  const timeline = Animation.create({
+  const plan = {
     ok: true, initialPose: pose(initial), initialContacts: initial,
     steps: [{ limb: 'rightHand', id: 'nextHand', contacts: hand, pose: pose(hand) },
       { limb: 'leftFoot', id: 'nextFoot', contacts: foot, pose: pose(foot) }],
-  }, raised);
+  };
+  const timeline = Animation.create(plan, raised);
   const [reach, step] = timeline.segments;
   const sample = (segment, t) => timeline.sample(segment.start + t * segment.duration).pose;
   const loaded = sample(reach, reach.release - 0.01), airborne = sample(reach, 0.5);
   assert.deepEqual(loaded.points.rightHand, wall.rh);
   assert.equal(loaded.depth.rightHand, depths.rh);
-  assert.ok(loaded.torso.x > 1 && loaded.torso.y < stance.y);
-  assert.ok(loaded.depth.rightHip < loaded.depth.leftHip && loaded.depth.pelvis < sample(reach, 0).depth.pelvis);
-  assert.ok(airborne.torso.theta > 0);
-  assert.equal(airborne.torso.hipTheta, loaded.torso.hipTheta, 'a hand reach should not swivel the pelvis');
-  assert.equal(airborne.torso.space.hipYaw, loaded.torso.space.hipYaw);
-  assert.deepEqual(airborne.feet.right.heel, loaded.feet.right.heel);
-  assert.ok(sample(reach, 0).diagnostics.centerOfMass.z > 11);
-  assert.ok(sample(reach, 0).depth.pelvis > sample(reach, 0).depth.neck);
+  // Physics keyframes: before letting go, the body balances on the other three
+  // contacts (the moving hand carries no load); the next stance holds as well.
+  const release = timeline.keyframes.moves[0].release.report;
+  assert.ok(release.forceResidual < 0.03 && release.torqueResidual < 0.5, `release balance ${release.forceResidual}`);
+  assert.deepEqual(release.contacts.map(c => c.limb).sort(), ['leftFoot', 'leftHand', 'rightFoot']);
+  assert.ok(timeline.keyframes.moves.every(m => m.settled.report.balanced), 'settled stances hold statically');
   assert.ok(airborne.motion.airborne && airborne.motion.grip < 0.5);
   assert.ok(airborne.depth.rightHand > depths.nextHand);
-  assert.deepEqual(airborne.diagnostics.supportHull, IK.convexHull([wall.lh, wall.lf, wall.rf]));
+  // The planted shoe keeps its toe on the hold while the hand moves.
+  assert.deepEqual(airborne.points.rightFoot, wall.rf);
+  assert.equal(airborne.depth.rightFoot, depths.rf);
   const stepping = sample(step, (step.release + step.catch) / 2);
   assert.equal(stepping.motion.supportFoot, 'rightFoot');
   assert.deepEqual(stepping.points.rightFoot, wall.rf);
   assert.equal(stepping.depth.rightFoot, depths.rf);
   assert.ok(stepping.depth.leftFoot > depths.nextFoot);
-  assert.deepEqual(stepping.feet.right.ankle, loaded.feet.right.ankle);
-  assert.ok(Math.abs(stepping.torso.space.hipYaw - loaded.torso.space.hipYaw) < 0.12);
   assert.ok(stepping.points.leftFoot.y > (wall.lf.y + wall.nextFoot.y) / 2 + 1);
   assert.deepEqual(sample(step, 1).points.leftFoot, wall.nextFoot);
   assert.equal(sample(step, 1).depth.leftFoot, depths.nextFoot);
@@ -130,6 +128,16 @@ test('a hand reach loads a shoe before release, and a foot lifts between raised 
   assert.deepEqual(balance.contacts.map(c => c.limb), ['leftHand', 'rightHand', 'rightFoot']);
   assert.ok(balance.contacts.every(({ limb, force }) => limb.endsWith('Foot') ? force.z >= 0 : force.z <= 0));
   assert.ok(Number.isFinite(balance.forceResidual) && Number.isFinite(balance.torqueResidual));
+  const effort = IK.contactEffort(stepping);
+  assert.deepEqual(effort.contacts.map(c => c.limb), ['leftHand', 'rightHand', 'rightFoot'], 'the swinging foot carries no load');
+});
+
+test('the legacy scripted stance stays available for comparison', () => {
+  const { plan, placements } = fixture();
+  const legacy = Animation.create(plan, placements, { legacy: true });
+  assert.equal(legacy.keyframes, undefined);
+  const frame = legacy.sample(legacy.duration / 2).pose;
+  assert.ok(!frame.physics && frame.diagnostics.maxSegmentResidual < 0.01);
 });
 
 test('hold forces oppose gravity and its turning moment in a supported hang', () => {

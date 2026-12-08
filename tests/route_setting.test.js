@@ -124,3 +124,30 @@ test('a better spatial probe can select a different beta for the same climb', as
   assert.equal(route.betaPlan.alternatives[0], clear);
   assert.equal(route.motionAssessment.cost, .1);
 });
+
+test('live candidates still pass novelty and beta checks and retain their model provenance', async () => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);
+  const data = context.window.CLIMBGEN_DATA;
+  const generator = Generator.create(data, { salt: 'live-model-consumer' });
+  const request = { grade: 'V5', name: 'Switchback', style: 'static' };
+  const sample = Generator.create(data, { salt: 'live-model-fixture' });
+  const rnn = sample.generate(request);
+  const diffusion = sample.generate({ ...request, sequence: 1 });
+  const checked = [];
+  const modelCandidates = [
+    { model: 'rnn', holds: data.routes[0].holds },
+    { model: 'rnn', holds: rnn.holds },
+    { model: 'diffusion', holds: diffusion.holds },
+  ];
+  const result = await generator.generatePlayable(request, candidate => {
+    checked.push(candidate.source.model);
+    return { ok: candidate.source.model === 'diffusion', steps: [] };
+  }, { modelCandidates, requireModel: true, maxChecks: 4 });
+  assert.deepEqual(checked, ['rnn', 'diffusion']);
+  assert.equal(result.source.model, 'diffusion');
+  assert.equal(result.grade, 'V5');
+  await assert.rejects(generator.generatePlayable(request, () => ({ ok: false }), {
+    modelCandidates, requireModel: true, maxChecks: 4,
+  }), /Could not find a beta-plannable variant/);
+});

@@ -29,14 +29,14 @@ profiles_path = ROOT / "data/tb2-hold-profiles.js"
 hold_geometry_path = ROOT / "data/tb2-hold-geometry.js"
 board_3d_path = ROOT / "board_3d.js"
 hold_profiles_path = ROOT / "hold_profiles.js"
+hold_vectors_path = ROOT / "hold_vectors.js"
 app_path = ROOT / "app.js"
 animation_path = ROOT / "animation.js"
 ik_path = ROOT / "ik.js"
+pose_physics_path = ROOT / "pose_physics.js"
 planner_path = ROOT / "planner.js"
 route_generator_path = ROOT / "route_generator.js"
 route_evaluator_path = ROOT / "route_evaluator.js"
-photo_suggestions_path = ROOT / "photo_suggestions.js"
-photo_hold_detector_path = ROOT / "photo_hold_detector.js"
 style_path = ROOT / "styles.css"
 replacements = {
     "<!-- INLINE_STYLES -->": f'<link rel="stylesheet" href="./styles.css?v={cache_version(style_path)}" />',
@@ -51,14 +51,14 @@ replacements = {
     "<!-- INLINE_MODELS -->": (
         f'<script src="./hold_spectrum.js?v={cache_version(spectrum_api_path)}"></script>'
         f'<script src="./hold_profiles.js?v={cache_version(hold_profiles_path)}"></script>'
+        f'<script src="./hold_vectors.js?v={cache_version(hold_vectors_path)}"></script>'
         f'<script src="./route_evaluator.js?v={cache_version(route_evaluator_path)}"></script>'
         f'<script src="./route_generator.js?v={cache_version(route_generator_path)}"></script>'
         f'<script src="./ik.js?v={cache_version(ik_path)}"></script>'
+        f'<script src="./pose_physics.js?v={cache_version(pose_physics_path)}"></script>'
         f'<script src="./animation.js?v={cache_version(animation_path)}"></script>'
         f'<script src="./board_3d.js?v={cache_version(board_3d_path)}"></script>'
         f'<script src="./planner.js?v={cache_version(planner_path)}"></script>'
-        f'<script src="./photo_suggestions.js?v={cache_version(photo_suggestions_path)}"></script>'
-        f'<script src="./photo_hold_detector.js?v={cache_version(photo_hold_detector_path)}"></script>'
     ),
     "<!-- INLINE_ANALYSIS -->": "\n    ".join(
         f'<script src="./analysis/{name}?v={analysis_version(name)}"></script>'
@@ -76,7 +76,7 @@ if DIST.exists():
     shutil.rmtree(DIST)
 (DIST / "data").mkdir(parents=True)
 (DIST / "assets").mkdir()
-for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "planner.js", "photo_suggestions.js", "photo_hold_detector.js", "styles.css"):
+for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "hold_vectors.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "pose_physics.js", "planner.js", "styles.css"):
     shutil.copy2(ROOT / name, DIST / name)
 shutil.copy2(ROOT / "data/tb2-mirror-40.js", DIST / "data/tb2-mirror-40.js")
 shutil.copy2(setting_data_path, DIST / "data" / setting_data_path.name)

@@ -6,6 +6,21 @@ A simple climb generator for a fixed 40° Tension Board 2 Mirror problem. Choose
 
 Run `python3 scripts/build_standalone.py` to create self-contained `index.html`, `index.template.html`, and `index.source.html` files, then open `index.html` in a modern browser. `index.shell.html` is the shared build source. After editing the app, styles, data, or assets, rerun the standalone builder.
 
+## Live generation with RNN and diffusion
+
+Build and serve the TB2 app locally with Python 3.9+, Flask, NumPy and PyTorch 2.5+. The local server loads both checkpoints at startup.
+
+```bash
+python3 -m pip install flask numpy torch
+python3 scripts/train_rnn.py
+python3 scripts/build_pages.py
+python3 scripts/serve_generation.py
+```
+
+If `models/tb2-spectrum-diffusion.pt` is missing, first run `python3 scripts/train_diffusion.py --epochs 50 --samples-per-grade 150`, which also refreshes the static diffusion seed pool. Pass `--db /path/to/tb2.sqlite` to `train_rnn.py` to include additional community climbs from a BoardLib snapshot. The training split groups routes by mirrored hand placements. Training derives a reachable hand order from each route's holds and orders footholds by height. The GRU learns next-hold probabilities conditioned on grade, previous holds and the next hold's role.
+
+Open [ClimbGen locally](http://127.0.0.1:8765). On the name step, the default **RNN + diffusion** samples candidates from both checkpoints. You can also choose a single model. The app checks novelty, estimates grade and style fit, and searches for a four-limb contact plan before presenting a result. The climb name helps seed the sampling. GitHub Pages and standalone builds use the bundled TB2 data and diffusion seeds as before.
+
 ## Dataset
 
 `data/tb2-mirror-40.js` contains the 498 actual base-set placements in the selected 12 × 12 Mirror layout and 3,027 eligible 40° community climbs. The route slice keeps listed single-frame climbs with at least three ascents and a quality average of 2.4 or higher, then filters to routes whose holds all exist in the selected layout and have one or two starts, three to five middle holds, one finish, and one to four foot holds. The authentic transparent wood and plastic placement images are in `assets/`; the standalone builder embeds them along with the data so both pages work offline.
@@ -56,13 +71,7 @@ The name entered in the app is the route title and one input to a per-session ra
 
 The result panel separates modeled kinematic checks from the approximate support score and states that physical feasibility is unverified. Debug details are hidden by default; open “Planner diagnostics” to view explored states, rejected transitions, timing, weighted cost, center of mass, and support hull. The planner retains up to three distinct low-cost contact sequences from the completed beam and lets the climber cycle through them. These are alternative outputs of the same geometric cost function, not learned or expert-validated beta.
 
-## Build a climb from a wall photo
-
-The experimental photo builder keeps an uploaded wall image in the browser session. After the user marks the wall's four corners, `photo_hold_detector.js` segments a single foreground mask against the dominant wall colors, closes tiny texture gaps, scores connected regions, and outlines each candidate. The wall mask excludes foliage, mats, and supports outside the climbing surface. Users can remove false marks, add missed holds, select a start, and choose among ranked next-hold options, including a possible finish. This remains an experimental image-segmentation heuristic, not a trained hold model; it can merge same-colored adjacent holds or miss shadowed/textured holds. Suggestions use corrected hold coordinates and TB2 community-route movement geometry as a prior. A single image does not establish physical wall angle or scale; angle input is optional and user supplied. Suggestions are not photo-conditioned diffusion and do not verify reachability or safety. `photo_suggestions.js` and `photo_hold_detector.js` are loaded by both Pages and standalone builds.
-
-There are public image datasets that could seed a hold detector, but their rights need to be checked at the image-source level. The [Crimps Bouldering Holds dataset](https://universe.roboflow.com/crimps/bouldering-holds-rpoux) states CC BY 4.0 for its 427-image version; retain attribution and confirm export/model redistribution terms before bundling a trained model. [ClimbInst](https://huggingface.co/datasets/ClimbVision/ClimbInst) has more annotations, but defers to the licenses of its constituent image sources. Do not treat arbitrary web images or videos as training data simply because they are publicly viewable; [YouTube's developer policies](https://developers.google.com/youtube/terms/developer-policies/) prohibit scraping and downloading or storing audiovisual copies without prior written approval.
-
-### Reproducible evaluation
+## Reproducible evaluation
 
 Run `node --test tests/planner.test.js` for IK, deterministic route, and explicit failure tests. Run `node scripts/evaluate_planner.js` to benchmark a deterministic stratified sample (indices 0, 11, 22, …, 111) spanning V0–V11. On the current local run, the planner found a contact plan for 11 of 12 routes, with an average of 8.7 contact actions and 29 foot moves across those 11 plans. Search time ranged from a few milliseconds to 1.57 seconds on this machine. One case returned no plan within the configured model/search limits.
 

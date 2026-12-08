@@ -1,0 +1,377 @@
+/* Physics-based keyframe poses for a planned beta.
+
+   For every move the solver finds three static poses:
+     release  old contacts, the moving limb carries no load
+     catch    new contacts, the moving limb has arrived but carries no load
+     settled  new contacts, all limbs loaded
+   Each pose minimises static effort (IK.contactEffort: equilibrium, joint
+   torques over capacity, grip load on each hold's strength, hand forces inside
+   each hold's pull cone) plus joint comfort, body/wall clearance and
+   continuity with the previous keyframe, over 14 body variables. Hard joint
+   limits, reach and foot clearance are compared first (feasibility). The
+   search is a deterministic Hooke–Jeeves pattern search with fixed
+   evaluation budgets, so results do not depend on machine speed.
+
+   This is a static model: no momentum, so a catch that cannot be held
+   statically is reported as "dynamic". */
+(function (root, factory) {
+  const api = factory(root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null));
+  root.ClimbGenPosePhysics = api;
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(globalThis, (IK) => {
+  const VARIABLES = ['x', 'y', 'depth', 'pitch', 'theta', 'hipTheta', 'hipYaw', 'chestYaw',
+    'elbowLeft', 'elbowRight', 'kneeLeft', 'kneeRight', 'shoeLeft', 'shoeRight'];
+  const STEPS = [3, 3, 3, .12, .08, .06, .08, .08, .3, .3, .25, .25, .12, .12];
+  const LOW = [-75, -10, 2, -1.1, -.48, -.66, -.3, -.55, -2.2, -2.2, -1.4, -1.4, -.1, -.1];
+  const HIGH = [75, 150, 40, .3, .48, .66, .3, .55, 2.2, 2.2, 1.4, 1.4, 1.2, 1.2];
+  const BUDGET = { settled: 320, release: 160, catch: 160, rank: 90 };
+  // Minimum distance (inches) of body points from the board face.
+  const WALL_CLEARANCE = { pelvis: 6, neck: 5, head: 4.5, leftKnee: 2.5, rightKnee: 2.5, leftElbow: 2, rightElbow: 2, leftHip: 4.5, rightHip: 4.5 };
+  const CLEARANCE_ENTRIES = Object.entries(WALL_CLEARANCE);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lookup = (placements, id) => IK.lookup(placements, id);
+
+  function inputs(v) {
+    return {
+      torso: { x: v[0], y: v[1], theta: v[4], hipTheta: v[5] },
+      space: { depth: v[2], pitch: v[3], hipYaw: v[6], chestYaw: v[7], shoePitch: { left: v[12], right: v[13] } },
+      bendOffsets: { leftHand: v[8], rightHand: v[9], leftFoot: v[10], rightFoot: v[11] },
+    };
+  }
+  function poseFor(v, contacts, placements, options = {}) {
+    const { torso, space, bendOffsets } = inputs(v);
+    return IK.poseAt(torso, contacts, placements, { space: { ...space, ...(options.swing || {}) }, bendOffsets, physics: true,
+      overhangDeg: options.overhangDeg ?? 40, jointsOnly: options.jointsOnly ?? false, motion: options.motion });
+  }
+  // The pose solver projects the pelvis into reach and clamps trunk angles;
+  // continue the search from the pose that was actually built.
+  function projected(v, pose) {
+    const out = v.slice();
+    out[0] = pose.torso.x; out[1] = pose.torso.y; out[2] = pose.torso.space.depth; out[3] = pose.torso.space.pitch;
+    out[4] = pose.torso.theta; out[5] = pose.torso.hipTheta; out[6] = pose.torso.space.hipYaw; out[7] = pose.torso.space.chestYaw;
+    return out;
+  }
+  function worldHeight(point, overhangDeg) {
+    const a = overhangDeg * Math.PI / 180;
+    return point.y * Math.cos(a) - (point.z || 0) * Math.sin(a);
+  }
+
+  /* Score one candidate. Returns {v, feasibility, cost, pose, effort}. With a
+     reference result, a candidate already less feasible than it is rejected
+     before the (costlier) force solve: feasibility is compared first anyway. */
+  function evaluate(v, context, reference = null) {
+    const { contacts, placements, unloaded, overhangDeg = 40, previous } = context;
+    const pose = poseFor(v, contacts, placements, { overhangDeg, jointsOnly: true });
+    const d = pose.diagnostics;
+    let wall = 0, deepest = 0;
+    for (const [key, minimum] of CLEARANCE_ENTRIES) {
+      if (pose.depth[key] == null) continue;
+      const gap = minimum - pose.depth[key];
+      if (gap > 0) { wall += gap * gap; deepest = Math.max(deepest, gap); }
+    }
+    const feasibility = 10 * Math.max(0, d.maxSegmentResidual - 0.02) + Math.max(0, d.maxAngleViolationDeg - 0.5) / 10
+      + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance) + Math.max(0, deepest - 2);
+    if (reference && feasibility > reference.feasibility + 1e-6) return { v: projected(v, pose), feasibility, cost: Infinity, pose, effort: null };
+    const effort = IK.contactEffort(pose, { unloaded, warm: context.warm, overhangDeg });
+    context.warm = effort.coefficients;
+    let capPenalty = 0;
+    for (const contact of effort.contacts) if (Number.isFinite(contact.cap)) capPenalty += 20 * Math.max(0, contact.magnitude - contact.cap) ** 2;
+    const actual = projected(v, pose);
+    let continuity = 0;
+    if (previous) {
+      continuity += 0.02 * ((actual[0] - previous[0]) ** 2 + (actual[1] - previous[1]) ** 2 + (actual[2] - previous[2]) ** 2);
+      for (let i = 3; i < 8; i++) continuity += 0.5 * (actual[i] - previous[i]) ** 2;
+      for (let i = 8; i < 14; i++) continuity += 0.3 * (actual[i] - previous[i]) ** 2;
+    }
+    const com = effort.center;
+    const cost = effort.objective + capPenalty + 0.5 * d.articulationCost + 12 * d.bodyCollision + 4 * wall + continuity
+      + 0.004 * worldHeight(com, overhangDeg);
+    return { v: actual, feasibility, cost, pose, effort };
+  }
+  const better = (a, b) => {
+    if (Math.abs(a.feasibility - b.feasibility) > 1e-6) return a.feasibility < b.feasibility;
+    return a.cost < b.cost - 1e-9;
+  };
+  function clampVector(v) { return v.map((x, i) => clamp(x, LOW[i], HIGH[i])); }
+
+  /* Deterministic Hooke–Jeeves pattern search from one start. A generator so
+     callers can yield to the browser; it yields after each evaluation. */
+  function* patternSearch(start, context, budget, steps = STEPS) {
+    let evaluations = 0;
+    const run = (v, reference = null) => { evaluations++; return evaluate(clampVector(v), context, reference); };
+    let base = start.cost != null ? start : run(start.v);
+    let step = steps.slice(), halvings = 0;
+    const explore = function* (point) {
+      let current = point;
+      for (let i = 0; i < VARIABLES.length && evaluations < budget; i++) {
+        for (const direction of [1, -1]) {
+          if (evaluations >= budget) break;
+          const v = current.v.slice();
+          v[i] += direction * step[i];
+          const trial = run(v, current);
+          yield evaluations;
+          if (better(trial, current)) { current = trial; break; }
+        }
+      }
+      return current;
+    };
+    while (evaluations < budget && halvings <= 4) {
+      const explored = yield* explore(base);
+      if (better(explored, base)) {
+        // Pattern move along the improving direction, then explore there.
+        let previousBase = base;
+        base = explored;
+        while (evaluations < budget) {
+          const pattern = run(base.v.map((x, i) => 2 * x - previousBase.v[i]));
+          yield evaluations;
+          const next = yield* explore(pattern);
+          if (!better(next, base)) break;
+          previousBase = base;
+          base = next;
+        }
+      } else {
+        step = step.map((s) => s / 2);
+        halvings++;
+      }
+    }
+    return { best: base, evaluations };
+  }
+
+  // A seed whose elbows and knees take their own comfortable bend planes
+  // for the seed's trunk (the pose solver's local search), as a second start.
+  function relaxed(v, contacts, placements, overhangDeg) {
+    const { torso, space, bendOffsets } = inputs(v);
+    const pose = IK.poseAt(torso, contacts, placements, { space, physics: true, overhangDeg, jointsOnly: true,
+      bendOffsets: {}, bendPriors: { leftHand: bendOffsets.leftHand, rightHand: bendOffsets.rightHand } });
+    const out = projected(v, pose);
+    ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'].forEach((limb, i) => {
+      if (Number.isFinite(pose.bendOffsets?.[limb])) out[8 + i] = pose.bendOffsets[limb];
+    });
+    return out;
+  }
+  /* Solve one keyframe from several seeds: every seed and its relaxed variant
+     is scored once, the two best get a short search, and the better one
+     continues with the remaining budget. */
+  function* solveKeyframe(contacts, placements, { unloaded = null, seeds, previous = null, budget = BUDGET.settled, overhangDeg = 40 } = {}) {
+    const context = { contacts, placements, unloaded, overhangDeg, previous, warm: null };
+    const unique = [];
+    const expanded = seeds.filter(Boolean).flatMap((seed) => [seed, relaxed(clampVector(seed), contacts, placements, overhangDeg)]);
+    for (const seed of expanded) if (!unique.some((u) => u.every((x, i) => Math.abs(x - seed[i]) < 1e-9))) unique.push(seed);
+    let candidates = [];
+    let spent = 0;
+    // Yield a cumulative evaluation count across the searches.
+    const search = function* (start, size, steps) {
+      const iterator = patternSearch(start, context, size, steps);
+      let step;
+      while (!(step = iterator.next()).done) yield spent + step.value;
+      spent += step.value.evaluations;
+      return step.value;
+    };
+    const order = (a, b) => (better(a, b) ? -1 : better(b, a) ? 1 : 0);
+    const starts = unique.map((seed) => { spent++; return evaluate(clampVector(seed), context); }).sort(order);
+    const screen = starts.length > 1 ? Math.min(60, Math.floor(budget / 5)) : 0;
+    if (screen) for (const start of starts.slice(0, 2)) candidates.push((yield* search(start, screen)).best);
+    else candidates.push(starts[0]);
+    candidates.sort(order);
+    const result = yield* search(candidates[0], Math.max(1, budget - spent), screen ? STEPS.map((s) => s / 2) : STEPS);
+    const best = result.best;
+    // Rebuild the full pose (with fingers) and report.
+    const pose = poseFor(best.v, contacts, placements, { overhangDeg });
+    const effort = IK.contactEffort(pose, { unloaded, overhangDeg });
+    return { v: best.v, feasibility: best.feasibility, cost: best.cost, unloaded, report: summary(pose, effort, best) };
+  }
+  function summary(pose, effort, best) {
+    return {
+      effort: effort.effort, jointEffort: effort.jointEffort, gripEffort: effort.gripEffort,
+      forceResidual: effort.forceResidual, torqueResidual: effort.torqueResidual, peakJoint: effort.peakJoint,
+      contacts: effort.contacts.map((c) => ({ limb: c.limb, load: c.magnitude, capacityShare: c.capacityShare })),
+      maxAngleViolationDeg: pose.diagnostics.maxAngleViolationDeg, comfort: pose.diagnostics.articulationCost,
+      maxMomentShare: Math.max(0, ...effort.contacts.map((c) => c.momentShare)),
+      maxLoadShare: Math.max(0, ...effort.contacts.map((c) => c.capacityShare ?? 0)),
+      feasible: best.feasibility < 1e-6,
+      // Holdable without momentum: balanced, no contact twisted beyond 1.5×
+      // its moment capacity, no hand loaded past its hold's cap.
+      balanced: effort.forceResidual <= 0.03 && effort.torqueResidual <= 0.5
+        && effort.contacts.every((c) => c.momentShare <= 1.5 && (c.capacityShare ?? 0) <= 1),
+    };
+  }
+
+  /* Starting points. */
+  function stanceSeed(torso, contacts, placements, overhangDeg = 40) {
+    // The legacy hanging stance, used as one seed for the solver.
+    const a = overhangDeg * Math.PI / 180, down = Math.cos(a), out = Math.sin(a);
+    const left = lookup(placements, contacts.leftFoot), right = lookup(placements, contacts.rightFoot);
+    const leftHand = lookup(placements, contacts.leftHand), rightHand = lookup(placements, contacts.rightHand);
+    const footCenter = (left.x + right.x) / 2, spread = Math.max(12, Math.abs(right.x - left.x)), stagger = (right.y - left.y) / spread;
+    const feetHeight = Math.max(left.y, right.y);
+    const y = torso.y - down * (2 + 4 * clamp((torso.y - feetHeight - 13) / 13, 0, 1));
+    const depth = 7 + 17 * out + ((left.z || 0) + (right.z || 0)) / 2;
+    const handHeight = (leftHand.y + rightHand.y) / 2;
+    const hangDepth = (handHeight - y - IK.DEFAULT_BODY.torsoLength * 0.45) * out / Math.max(0.25, down);
+    const resting = depth + clamp(0.32 * (hangDepth - depth), -2, 6);
+    const hipYaw = clamp(-0.19 * stagger - (torso.x - footCenter) * 0.004, -0.24, 0.24);
+    return [torso.x + clamp((footCenter - torso.x) * 0.23, -7, 7), Math.max(y, (4.5 + resting * out) / Math.max(0.25, down)), resting, -0.45 * out,
+      torso.theta || 0, clamp(0.35 * (torso.hipTheta || 0) + 0.11 * stagger, -0.18, 0.18), hipYaw, hipYaw * 0.65, 0, 0, 0, 0, 0.44, 0.44];
+  }
+  function hangSeed(contacts, placements, overhangDeg = 40) {
+    // Pelvis well below the hands, away from the wall: a near-plumb hang.
+    const hands = [lookup(placements, contacts.leftHand), lookup(placements, contacts.rightHand)];
+    const x = (hands[0].x + hands[1].x) / 2, y = Math.min(hands[0].y, hands[1].y) - 30;
+    return [x, y, 16, -0.55, 0, 0, 0, 0, 0, 0, 0, 0, 0.44, 0.44];
+  }
+
+  /* Solve all keyframes of one planned beta. A generator yielding progress
+     {done, total}; returns {initial, moves, totals}. */
+  function* solvePlan(plan, placements, options = {}) {
+    const overhangDeg = options.overhangDeg ?? 40;
+    const budget = { ...BUDGET, ...(options.budget || {}) };
+    const total = budget.settled * (plan.steps.length + 1) + (budget.release + budget.catch) * plan.steps.length;
+    let done = 0;
+    const tick = function* (generator, size) {
+      let last = 0, step;
+      while (!(step = generator.next()).done) {
+        if (step.value - last >= 50) { done += step.value - last; last = step.value; yield { done, total }; }
+      }
+      done += Math.max(0, size - last);
+      return step.value;
+    };
+    const initialContacts = plan.initialContacts;
+    const initial = yield* tick(solveKeyframe(initialContacts, placements, { overhangDeg, budget: budget.settled,
+      seeds: [stanceSeed(plan.initialPose.torso, initialContacts, placements, overhangDeg), hangSeed(initialContacts, placements, overhangDeg)] }), budget.settled);
+    const moves = [];
+    let before = initial, contacts = initialContacts;
+    for (const step of plan.steps) {
+      const planner = stanceSeed(step.pose.torso, step.contacts, placements, overhangDeg);
+      const release = yield* tick(solveKeyframe(contacts, placements, { overhangDeg, unloaded: step.limb, previous: before.v,
+        budget: budget.release, seeds: [before.v] }), budget.release);
+      const caught = yield* tick(solveKeyframe(step.contacts, placements, { overhangDeg, unloaded: step.limb, previous: release.v,
+        budget: budget.catch, seeds: [release.v, planner] }), budget.catch);
+      const settled = yield* tick(solveKeyframe(step.contacts, placements, { overhangDeg, previous: caught.v,
+        budget: budget.settled, seeds: [caught.v, planner] }), budget.settled);
+      caught.dynamic = !caught.report.balanced;
+      moves.push({ limb: step.limb, id: step.id, release, catch: caught, settled });
+      before = settled;
+      contacts = step.contacts;
+    }
+    return { initial, moves, totals: totals(initial, moves), budget };
+  }
+  function totals(initial, moves) {
+    const frames = [initial, ...moves.flatMap((m) => [m.release, m.catch, m.settled])];
+    let peak = { effort: 0, move: null, joint: null };
+    moves.forEach((m, i) => {
+      for (const key of ['release', 'catch', 'settled']) if (m[key].report.effort > peak.effort) peak = { effort: m[key].report.effort, move: i + 1, phase: key, joint: m[key].report.peakJoint?.joint };
+    });
+    return {
+      catchEffort: moves.reduce((s, m) => s + m.catch.report.effort, 0),
+      meanEffort: frames.reduce((s, f) => s + f.report.effort, 0) / frames.length,
+      peak,
+      dynamicMoves: moves.map((m, i) => (m.catch.dynamic ? i + 1 : null)).filter(Boolean),
+      infeasibleKeyframes: frames.filter((f) => !f.report.feasible).length,
+      maxForceResidual: Math.max(...frames.map((f) => f.report.forceResidual)),
+    };
+  }
+  function solvePlanSync(plan, placements, options = {}) {
+    const iterator = solvePlan(plan, placements, options);
+    let step;
+    while (!(step = iterator.next()).done) { /* run to completion */ }
+    return step.value;
+  }
+  /* Quick physics score of a plan for ranking alternatives: catch keyframes
+     only, each from the planner's torso and the previous catch. */
+  function* rankPlan(plan, placements, options = {}) {
+    const overhangDeg = options.overhangDeg ?? 40, budget = options.budget ?? BUDGET.rank;
+    let previous = null, catchEffort = 0, peak = 0, infeasible = 0, dynamic = 0;
+    for (const step of plan.steps) {
+      const seeds = [stanceSeed(step.pose.torso, step.contacts, placements, overhangDeg), previous];
+      let done = 0, result, iterator = solveKeyframe(step.contacts, placements, { overhangDeg, unloaded: step.limb, previous, budget, seeds });
+      while (!(result = iterator.next()).done) if (result.value - done >= 50) { done = result.value; yield 50; }
+      const r = result.value.report;
+      catchEffort += r.effort; peak = Math.max(peak, r.effort);
+      if (!r.feasible) infeasible++;
+      if (!r.balanced) dynamic++;
+      previous = result.value.v;
+    }
+    return { catchEffort, peak, infeasible, dynamic, score: catchEffort + 3 * peak + 100 * infeasible + 0.3 * (plan.cost || 0) };
+  }
+  /* Rank up to N alternatives, then solve the winner fully. */
+  function* solveBest(alternatives, placements, options = {}) {
+    const list = alternatives.slice(0, options.maxAlternatives ?? 6);
+    const total = list.length * (options.rankBudget ?? BUDGET.rank) * 10 + 1;
+    let done = 0;
+    const ranked = [];
+    for (const [index, plan] of list.entries()) {
+      const iterator = rankPlan(plan, placements, { overhangDeg: options.overhangDeg, budget: options.rankBudget });
+      let step;
+      while (!(step = iterator.next()).done) { done += step.value; yield { phase: 'rank', done, total, alternative: index + 1, of: list.length }; }
+      ranked.push({ index, plan, rank: step.value });
+    }
+    ranked.sort((a, b) => a.rank.score - b.rank.score || a.index - b.index);
+    const winner = ranked[0];
+    const solveIterator = solvePlan(winner.plan, placements, options);
+    let step;
+    while (!(step = solveIterator.next()).done) yield { phase: 'solve', done: step.value.done, total: step.value.total };
+    return { ranked: ranked.map((r) => ({ index: r.index, ...r.rank, plannerCost: r.plan.cost })), winner: winner.index, keyframes: step.value };
+  }
+  function runAsync(iterator, { signal, onProgress } = {}) {
+    return new Promise((resolve, reject) => {
+      const pump = () => {
+        try {
+          if (signal?.aborted) { iterator.return?.(); resolve(null); return; }
+          const started = Date.now();
+          let step;
+          // Work for ~12 ms between paints.
+          do { step = iterator.next(); if (!step.done) onProgress?.(step.value); } while (!step.done && Date.now() - started < 12);
+          if (step.done) resolve(step.value); else setTimeout(pump, 0);
+        } catch (error) { reject(error); }
+      };
+      setTimeout(pump, 0);
+    });
+  }
+  const solveAsync = (plan, placements, options = {}) => runAsync(solvePlan(plan, placements, options), options);
+  const solveBestAsync = (alternatives, placements, options = {}) => runAsync(solveBest(alternatives, placements, options), options);
+
+  /* Nudge an in-between body state (between two solved keyframes) back inside
+     the hard joint limits while staying as close as possible to it. Kinematic
+     only, so it is cheap: no force solve. `build(v)` returns the pose. */
+  const REPAIR_WEIGHTS = [.05, .05, .05, 2, 2, 2, 2, 2, .5, .5, .5, .5, 1, 1];
+  function repairState(v, build, budget = 120) {
+    const score = (u) => {
+      const pose = build(u), d = pose.diagnostics;
+      const feasibility = Math.max(0, d.maxAngleViolationDeg - 0.5) / 10 + 10 * Math.max(0, d.maxSegmentResidual - 0.02)
+        + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance);
+      let distance = 0;
+      for (let i = 0; i < u.length; i++) distance += REPAIR_WEIGHTS[i] * (u[i] - v[i]) ** 2;
+      return { v: u, feasibility, cost: distance + 0.5 * d.articulationCost };
+    };
+    let best = score(v), evaluations = 1, step = STEPS.map((s) => s / 2);
+    if (best.feasibility < 1e-6) return best;
+    for (let halvings = 0; halvings < 4 && evaluations < budget && best.feasibility >= 1e-6; ) {
+      let improved = false;
+      for (let i = 0; i < v.length && evaluations < budget; i++) {
+        for (const direction of [1, -1]) {
+          const u = best.v.slice();
+          u[i] = clamp(u[i] + direction * step[i], LOW[i], HIGH[i]);
+          const trial = score(u);
+          evaluations++;
+          if (better(trial, best)) { best = trial; improved = true; break; }
+        }
+      }
+      if (!improved) { step = step.map((s) => s / 2); halvings++; }
+    }
+    return best;
+  }
+
+  /* Static effort over sampled playback frames (evaluation helper). */
+  function timelineEffort(frames, overhangDeg = 40) {
+    let sum = 0, peak = 0, count = 0;
+    for (const pose of frames) {
+      const effort = IK.contactEffort(pose, { overhangDeg });
+      if (!effort) continue;
+      sum += effort.effort; peak = Math.max(peak, effort.effort); count++;
+    }
+    return { mean: count ? sum / count : null, peak };
+  }
+
+  return { VARIABLES, BUDGET, inputs, poseFor, evaluate, solveKeyframe, solvePlan, solvePlanSync, rankPlan, solveBest,
+    solveAsync, solveBestAsync, stanceSeed, hangSeed, repairState, timelineEffort };
+});
