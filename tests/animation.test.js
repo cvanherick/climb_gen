@@ -17,6 +17,9 @@ function fixture() {
 }
 test('sampled playback retains planted anchors, stable bend directions and fixed limb lengths without joint spikes', () => {
   const { timeline, plan, placements } = fixture();
+  const probe = Animation.create(plan, placements, { probe: true });
+  assert.equal(probe.frames, plan.steps.length * 3 + 1);
+  assert.ok(Number.isFinite(probe.cost) && probe.clippingShare >= 0 && probe.clippingShare <= 1);
   let previous = null;
   let maxJointStep = 0;
   for (let t = 0; t < timeline.duration; t += 1000 / 60) {

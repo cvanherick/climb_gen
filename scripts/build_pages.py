@@ -21,6 +21,7 @@ def analysis_version(name):
     return hashlib.sha256(source).hexdigest()[:12]
 
 data_path = ROOT / "data/tb2-mirror-40.js"
+setting_data_path = ROOT / "data/tb2-setting-data.js"
 route_evaluator_data_path = ROOT / "data/tb2-route-evaluator.js"
 spectrum_path = ROOT / "data/tb2-hold-spectrum.js"
 spectrum_api_path = ROOT / "hold_spectrum.js"
@@ -44,6 +45,7 @@ replacements = {
         f'<script src="./data/tb2-hold-profiles.js?v={cache_version(profiles_path)}"></script>'
         f'<script src="./data/tb2-hold-geometry.js?v={cache_version(hold_geometry_path)}"></script>'
         f'<script src="./data/tb2-mirror-40.js?v={cache_version(data_path)}"></script>'
+        f'<script src="./data/{setting_data_path.name}?v={cache_version(setting_data_path)}"></script>'
         f'<script src="./data/tb2-route-evaluator.js?v={cache_version(route_evaluator_data_path)}"></script>'
     ),
     "<!-- INLINE_MODELS -->": (
@@ -77,6 +79,7 @@ if DIST.exists():
 for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "planner.js", "photo_suggestions.js", "photo_hold_detector.js", "styles.css"):
     shutil.copy2(ROOT / name, DIST / name)
 shutil.copy2(ROOT / "data/tb2-mirror-40.js", DIST / "data/tb2-mirror-40.js")
+shutil.copy2(setting_data_path, DIST / "data" / setting_data_path.name)
 shutil.copy2(route_evaluator_data_path, DIST / "data/tb2-route-evaluator.js")
 for image in (ROOT / "assets").glob("tb2-12x12-mirror-*.png"):
     shutil.copy2(image, DIST / "assets" / image.name)

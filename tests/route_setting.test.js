@@ -9,12 +9,60 @@ test('movement phrases distinguish a turn, a traverse and a reach with a recover
   const turn = line([[0, 8], [16, 18], [0, 30], [2, 42]]);
   const traverse = line([[0, 8], [16, 16], [32, 28], [32, 36]]);
   const reach = line([[0, 8], [0, 16], [0, 48], [0, 56]]);
+  const compression = line([[0, 8], [26, 16], [18, 16], [18, 36]]);
   const ladder = line([[0, 8], [0, 24], [0, 40], [0, 56]]);
   for (const [phrase, points] of [['change of direction', turn], ['rising traverse', traverse], ['setup and reach', reach]]) {
     assert.equal(Generator.movementFit(points, phrase), 1);
     assert.equal(Generator.movementFit(points.map(p => ({ x: -p.x, y: p.y })), phrase), 1);
     assert.equal(Generator.movementFit(ladder, phrase), 0);
   }
+  assert.equal(Generator.movementFit(compression, 'compression'), 1);
+  assert.equal(Generator.movementFit(reach, 'foot-led reach'), 1);
+});
+
+test('mirrored hand paths and changes only to feet share a novelty signature', () => {
+  const mirror = new Map([['1', 6], ['6', 1], ['2', 5], ['5', 2], ['3', 4], ['4', 3]]);
+  const original = [[1, 5], [2, 6], [3, 7], [7, 8]];
+  const reflected = [[6, 5], [5, 6], [4, 7], [8, 8]];
+  const signature = Generator.handSignature(original, mirror);
+  assert.equal(Generator.handSignature(reflected, mirror), signature);
+  assert.notEqual(Generator.handSignature([[6, 5], [4, 6], [5, 7], [8, 8]], mirror), signature);
+});
+
+test('routesetting styles distinguish repeated power moves from a single long reach and a sustained line', () => {
+  const beta = lengths => ({ steps: lengths.map((movementDistance, index) => ({
+    limb: index % 2 ? 'leftHand' : 'rightHand', id: String(index), role: 6, movementDistance,
+  })) });
+  const easyToOneCrux = beta([15, 64, 19, 16, 19, 18]);
+  const powerful = beta([38, 52, 42, 29]);
+  const even = beta([26, 30, 28, 31, 29, 28]);
+  const fit = (plan, style) => Generator.betaFit([], new Map(), plan, Generator.styles[style].intent);
+  assert.ok(fit(powerful, 'power') > fit(easyToOneCrux, 'power'));
+  assert.ok(fit(even, 'sustained') > fit(easyToOneCrux, 'sustained'));
+  assert.ok(fit(even, 'sustained') > fit(powerful, 'sustained'));
+  powerful.steps[0].movementType = 'cross-through';
+  assert.ok(fit(powerful, 'cross') > 0);
+  assert.equal(fit(even, 'cross'), 0);
+});
+
+test('compression rewards opposing pull directions and footwork requires a preceding foot placement', () => {
+  const placements = new Map([
+    ['wide', { x: -21, y: 43 }],
+    ['right', { x: 16, y: 45, profile: { verified: true, pull: { x: -.8 } } }],
+    ['left', { x: 1, y: 42, profile: { verified: true, pull: { x: .8 } } }],
+    ['low', { x: 4, y: 8 }], ['high', { x: 5, y: 27 }],
+  ]);
+  const initialContacts = { leftHand: 'wide', rightHand: 'right', leftFoot: 'low' };
+  const foot = { id: 'high', limb: 'leftFoot', role: 8, pose: {}, contacts: { ...initialContacts, leftFoot: 'high' } };
+  const reach = { id: 'left', limb: 'leftHand', role: 6, pose: {}, movementDistance: 30,
+    contacts: { ...foot.contacts, leftHand: 'left' } };
+  const plan = { initialContacts, steps: [foot, reach] };
+  const calculate = (plan, style) => Generator.betaFit([], placements, plan, Generator.styles[style].intent);
+  const withOpposition = calculate(plan, 'compression');
+  placements.get('left').profile.pull.x = -.8;
+  assert.ok(withOpposition > calculate(plan, 'compression'));
+  assert.ok(calculate(plan, 'footwork') > .7);
+  assert.equal(calculate({ initialContacts, steps: [reach] }, 'footwork'), 0);
 });
 
 test('generated problems are new and keep a single setting intent and grade through planner retries', async () => {
@@ -35,4 +83,44 @@ test('generated problems are new and keep a single setting intent and grade thro
   assert.equal(new Set(requests.map(r => r.grade)).size, 1);
   assert.equal(new Set(requests.map(r => r.movementIntent)).size, 1);
   assert.equal(route.movementFit, 0);
+});
+
+test('a composed problem has its own setup and avoids one-hand edits of reference lines', () => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);
+  const data = context.window.CLIMBGEN_DATA;
+  const generator = Generator.create(data, { salt: 'compose-new-crux' });
+  const route = generator.generate({ grade: 'V5', style: 'static', movementIntent: 'compression' });
+  assert.equal(route.source.templateKind, 'composed');
+  assert.equal(route.source.templateId, undefined);
+  assert.equal(route.source.cruxHolds.length, 2);
+  assert.ok(route.source.cruxHolds.every(id => route.holds.some(([hold, role]) => hold === id && role === 6)));
+
+  const coordinates = new Map(data.placements.map(p => [`${p.x},${p.y}`, p.id]));
+  const mirror = new Map(data.placements.map(p => [p.id, coordinates.get(`${-p.x},${p.y}`) ?? p.id]));
+  const handKeys = holds => new Set(holds.filter(([, role]) => role !== 8).map(([id, role]) => `${id}r${role}`));
+  const composed = handKeys(route.holds);
+  for (const reference of [...data.routes, ...data.generated, ...globalThis.CLIMBGEN_SETTING_DATA.templates]) {
+    for (const holds of [reference.holds, reference.holds.map(([id, role]) => [mirror.get(id), role])]) {
+      const existing = handKeys(holds);
+      const added = [...composed].filter(key => !existing.has(key)).length;
+      const removed = [...existing].filter(key => !composed.has(key)).length;
+      assert.ok(Math.max(added, removed) >= 2, 'route repeats a reference after one handhold change');
+    }
+  }
+});
+
+test('a better spatial probe can select a different beta for the same climb', async () => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);
+  const generator = Generator.create(context.window.CLIMBGEN_DATA, { salt: 'spatial-alternative' });
+  const bent = { ok: true, steps: [], label: 'clearance risk' };
+  const clear = { ok: true, steps: [], label: 'clearance preferred' };
+  const route = await generator.generatePlayable({ grade: 'V4', name: 'Probe fixture' },
+    () => ({ ...bent, alternatives: [bent, clear] }), {
+      maxChecks: 1, assessMotion: plan => ({ cost: plan === clear ? .1 : 1 }),
+    });
+  assert.equal(route.betaPlan.label, clear.label);
+  assert.equal(route.betaPlan.alternatives[0], clear);
+  assert.equal(route.motionAssessment.cost, .1);
 });

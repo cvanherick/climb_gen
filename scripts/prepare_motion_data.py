@@ -45,16 +45,21 @@ def wall_basis(sequence):
     raw_vertical = vec3(frame["vertical_axis_world"], "vertical_axis_world")
     vertical = [raw_vertical[i] - dot(raw_vertical, horizontal) * horizontal[i] for i in range(3)]
     vertical = unit(vertical, "vertical axis orthogonal to horizontal axis")
+    normal = [
+        horizontal[1] * vertical[2] - horizontal[2] * vertical[1],
+        horizontal[2] * vertical[0] - horizontal[0] * vertical[2],
+        horizontal[0] * vertical[1] - horizontal[1] * vertical[0],
+    ]
     scale = float(frame["board_units_per_meter"])
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("board_units_per_meter must be a positive finite number")
-    return origin, horizontal, vertical, scale
+    return origin, horizontal, vertical, normal, scale
 
 
 def project(point, basis):
-    origin, horizontal, vertical, scale = basis
+    origin, horizontal, vertical, normal, scale = basis
     delta = [point[i] - origin[i] for i in range(3)]
-    return [dot(delta, horizontal) * scale, dot(delta, vertical) * scale]
+    return [dot(delta, axis) * scale for axis in (horizontal, vertical, normal)]
 
 
 def prepare_sequence(sequence):
@@ -66,11 +71,12 @@ def prepare_sequence(sequence):
         raise ValueError("source.dataset and source.license are required for provenance")
     if not sequence.get("sequence_id"):
         raise ValueError("sequence_id is required")
-    scale = float(sequence["body_scale_m"])
-    if not math.isfinite(scale) or scale <= 0:
+    body_scale = float(sequence["body_scale_m"])
+    if not math.isfinite(body_scale) or body_scale <= 0:
         raise ValueError("body_scale_m must be a positive finite number")
 
     basis = wall_basis(sequence)
+    body_units = body_scale * basis[-1]
     output = []
     previous_t = -math.inf
     for frame_index, frame in enumerate(sequence.get("frames", [])):
@@ -81,11 +87,16 @@ def prepare_sequence(sequence):
         joints = frame.get("joints_world_m", {})
         if "pelvis" not in joints:
             raise ValueError(f"frame {frame_index}: joints_world_m.pelvis is required")
-        pelvis = project(vec3(joints["pelvis"], "pelvis joint"), basis)
-        joints_board = {name: project(vec3(point, f"joint {name}"), basis) for name, point in joints.items()}
+        joints_wall = {name: project(vec3(point, f"joint {name}"), basis) for name, point in joints.items()}
+        pelvis = joints_wall["pelvis"]
+        joints_board = {name: point[:2] for name, point in joints_wall.items()}
         joints_relative = {
-            name: [(xy[0] - pelvis[0]) / scale, (xy[1] - pelvis[1]) / scale]
+            name: [(xy[0] - pelvis[0]) / body_scale, (xy[1] - pelvis[1]) / body_scale]
             for name, xy in joints_board.items()
+        }
+        joints_relative_3d = {
+            name: [(value - center) / body_units for value, center in zip(point, pelvis)]
+            for name, point in joints_wall.items()
         }
 
         contacts = {}
@@ -100,9 +111,13 @@ def prepare_sequence(sequence):
             if "hold_id" in contact:
                 normalized["hold_id"] = contact["hold_id"]
             if "world_m" in contact:
-                xy = project(vec3(contact["world_m"], f"{limb} contact"), basis)
-                normalized["board_xy"] = xy
-                normalized["pelvis_relative_body"] = [(xy[0] - pelvis[0]) / scale, (xy[1] - pelvis[1]) / scale]
+                point = project(vec3(contact["world_m"], f"{limb} contact"), basis)
+                normalized["board_xy"] = point[:2]
+                normalized["pelvis_relative_body"] = [(point[i] - pelvis[i]) / body_scale for i in range(2)]
+                normalized["wall_xyz"] = point
+                normalized["pelvis_relative_body_3d"] = [
+                    (value - center) / body_units for value, center in zip(point, pelvis)
+                ]
             if not normalized:
                 raise ValueError(f"frame {frame_index}: {limb} contact needs hold_id and/or world_m")
             contacts[limb] = normalized
@@ -114,6 +129,8 @@ def prepare_sequence(sequence):
             "t_sec": t,
             "joints_board": joints_board,
             "joints_pelvis_body": joints_relative,
+            "joints_wall": joints_wall,
+            "joints_pelvis_body_3d": joints_relative_3d,
             "contacts": contacts,
         })
     if not output:

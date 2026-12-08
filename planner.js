@@ -15,13 +15,15 @@
     const maxExpanded = options.maxExpanded ?? 500;
     const beamWidth = options.beamWidth ?? 36;
     const maxDepth = options.maxDepth ?? 30;
-    const style = options.style === 'static' || options.style === 'dynamic' ? options.style : 'any';
+    const style = options.style;
+    const staticStyle = style === 'static' || style === 'footwork' || style === 'sustained';
+    const intent = options.movementIntent;
     const weights = {
       reach: 0.28, stability: 0.12, effort: 1, awkwardness: 1 / 90,
-      movement: style === 'dynamic' ? 0.36 : style === 'static' ? 0.82 : 0.65,
+      movement: style === 'dynamic' ? 0.36 : staticStyle ? 0.82 : 0.65,
       repeatLimb: style === 'dynamic' ? 0.1 : 0.18,
-      crossThrough: style === 'dynamic' ? 0.08 : style === 'static' ? 0.48 : 0.28,
-      highFoot: style === 'dynamic' ? 0.06 : style === 'static' ? 0.28 : 0.16,
+      crossThrough: style === 'dynamic' || style === 'cross' ? 0.08 : staticStyle ? 0.48 : 0.28,
+      highFoot: style === 'dynamic' || style === 'footwork' ? 0.06 : staticStyle ? 0.28 : 0.16,
       ...(options.weights || {}),
     };
     const lookup = (id) => placements instanceof Map ? placements.get(String(id)) || placements.get(id) : placements[String(id)];
@@ -190,13 +192,32 @@
               ? weights.highFoot * Math.min(2, (targetPosition.y - pose.torso.y + 4) / 20)
               : 0;
             const lungeBias = isHand && movement > 18
-              ? (style === 'dynamic' ? -0.24 : style === 'static' ? 0.18 : 0) * Math.min(1, (movement - 18) / 18)
+              ? (style === 'power' || style === 'dynamic' ? -0.24 : staticStyle ? 0.18 : 0) * Math.min(1, (movement - 18) / 18)
               : 0;
-            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty;
+            let sequenceBias = 0;
+            if (isHand && target.role === 6 && intent === 'foot-led reach') {
+              const last = current.path.at(-1);
+              if (last?.limb.endsWith('Foot') && last.stepRise > 7) {
+                const foot = lookup(last.id);
+                sequenceBias -= (style === 'footwork' ? .76 : .48) * Math.max(0, 1 - Math.abs(targetPosition.x - foot.x) / 30)
+                  * Math.min(1, movement / 24);
+              }
+            } else if (isHand && target.role === 6 && intent === 'compression' && !canMatch) {
+              const oldSpan = Math.abs(oldPosition.x - opposite.x);
+              const newSpan = Math.abs(targetPosition.x - opposite.x);
+              if (newSpan >= 6 && newSpan <= 22 && Math.abs(targetPosition.y - opposite.y) <= 16) {
+                sequenceBias -= .38 * Math.min(1, Math.max(0, (oldSpan - newSpan) / 12));
+              }
+            } else if (isHand && target.role === 6 && intent === 'cross-through' && crossesContact) {
+              sequenceBias -= .46 * Math.min(1, movement / 30);
+            }
+            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + sequenceBias;
             const next = {
               contacts, initialContacts: current.initialContacts, visited, pose, depth: depth + 1,
               g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + weights.stability * diag.stabilityCost + (diag.holdDirectionCost || 0) * 0.6 + (diag.footDifficultyCost || 0) * 0.15 + (diag.handDifficultyCost || 0) * 0.1 + repeatsLimb + movementQualityPenalty,
-              path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement, releaseSupportDistance: releaseDistance, movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag }],
+              path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement,
+                stepRise: targetPosition.y - oldPosition.y, releaseSupportDistance: releaseDistance,
+                movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag }],
             };
             const key = keyOf(next), previousCost = seen.get(key);
             if (previousCost != null && previousCost <= next.g) continue;

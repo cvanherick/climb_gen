@@ -28,18 +28,31 @@
         </section>
 
         <section id="tb2-view" class="app-view" hidden>
-          <button id="tb2-home" class="back-home" type="button">← All tools</button>
-        <section class="intro-row">
-          <div><h1>Set your next <em>problem.</em></h1></div>
-          <div class="intro-controls">
-            <label class="name-control" for="climb-name"><span>CLIMB NAME</span><input id="climb-name" type="text" maxlength="32" placeholder="e.g. Moonshot" autocomplete="off" aria-label="Climb name" /></label>
-            <label class="grade-control" for="grade-select"><span>TARGET GRADE</span><select id="grade-select" aria-label="Target climbing grade"><option value="any">Any</option><option>V0</option><option>V1</option><option>V2</option><option>V3</option><option>V4</option><option selected>V5</option><option>V6</option><option>V7</option><option>V8</option><option>V9</option><option>V10</option><option>V11</option></select></label>
-            <label class="style-control" for="style-select"><span>CLIMB STYLE</span><select id="style-select" aria-label="Climb movement style"><option value="any" selected>Any style</option><option value="static">Static</option><option value="dynamic">Dyno-like</option></select></label>
-            <button id="generate-button" class="generate-button" type="button"><span class="generate-icon">✳</span><span>Generate problem</span><span class="button-arrow">↗</span></button>
+          <nav class="tb2-nav" aria-label="TB2 navigation">
+            <button id="tb2-home" class="back-home" type="button">← All tools</button>
+            <button id="tb2-new" class="view-button" type="button" hidden>New climb</button>
+          </nav>
+          <div id="tb2-setup" class="tb2-setup">
+            <form id="tb2-settings" class="tb2-step" aria-labelledby="tb2-settings-title">
+              <h1 id="tb2-settings-title">Choose style and grade</h1>
+              <div class="tb2-settings-fields">
+                <label>Style <select id="style-select" aria-describedby="style-description"></select></label>
+                <label>Grade <select id="grade-select"><option value="any">Any</option><option>V0</option><option>V1</option><option>V2</option><option>V3</option><option>V4</option><option selected>V5</option><option>V6</option><option>V7</option><option>V8</option><option>V9</option><option>V10</option><option>V11</option></select></label>
+              </div>
+              <p id="style-description" class="tb2-step-copy"></p>
+              <button id="tb2-continue" class="generate-button" type="submit" disabled>Continue</button>
+            </form>
+            <form id="tb2-name" class="tb2-step" aria-labelledby="tb2-name-title" hidden>
+              <button id="tb2-back" class="view-button" type="button">← Style and grade</button>
+              <h1 id="tb2-name-title">Name your climb</h1>
+              <p id="tb2-selection" class="tb2-step-copy"></p>
+              <label><span>Climb name <small>Optional</small></span><input id="climb-name" type="text" maxlength="32" placeholder="e.g. Moonshot" autocomplete="off" /></label>
+              <button id="generate-button" class="generate-button" type="submit">Generate climb</button>
+            </form>
+            <p id="tb2-generation-status" class="tb2-step-copy" role="status"></p>
           </div>
-        </section>
 
-        <section class="content-grid">
+        <section id="tb2-result" class="content-grid" aria-labelledby="route-title" hidden>
           <div class="board-card">
             <div class="card-heading">
               <h2>12 × 12 Mirror</h2>
@@ -49,7 +62,6 @@
             <div class="board-area">
               <svg id="board-svg" viewBox="0 0 600 620" role="img" aria-label="Authentic TB2 Mirror hold layout with generated route highlighted"></svg>
               <canvas id="board-3d-canvas" tabindex="0" aria-label="Interactive 3D Tension Board" aria-describedby="board-3d-help" hidden></canvas>
-              <div id="board-hint" class="board-hint"><span>✳</span> Generate a problem to light the holds</div>
               <div class="board-angle">40° <i>FIXED ANGLE</i></div>
             </div>
             <div id="board-3d-tools" class="board-3d-tools" hidden>
@@ -85,11 +97,11 @@
           </div>
 
           <aside class="result-card">
-            <div class="result-top"><div><h2 id="route-title">Your problem</h2></div><span class="angle-chip" id="route-grade">40°</span></div>
-            <p class="result-copy" id="route-copy">Choose a grade and generate a problem.</p>
-            <div class="result-stats"><div><span>HOLDS</span><b id="hold-count">—</b></div><div><span>MOVES</span><b id="move-count">—</b></div><div><span>DATA POOL</span><b id="data-count">3,027</b></div></div>
-            <div class="sequence-heading"><p class="eyebrow">SUGGESTED BETA</p><span id="beta-status">WAITING</span></div>
-            <button id="beta-button" class="beta-button" type="button" hidden>Reveal beta</button>
+            <div class="result-top"><h2 id="route-title" tabindex="-1">Your climb</h2><span class="angle-chip" id="route-grade"></span></div>
+            <p class="result-copy" id="route-copy"></p>
+            <button id="beta-button" class="beta-button" type="button">Reveal beta</button>
+            <div id="beta-details" hidden>
+            <div class="sequence-heading"><p class="eyebrow">SUGGESTED BETA</p><span id="beta-status" role="status"></span></div>
             <div id="playback-controls" class="playback-controls" hidden>
               <button id="playback-toggle" type="button">Pause</button>
               <button id="playback-replay" type="button">Replay</button>
@@ -97,10 +109,10 @@
               <label>Speed <select id="playback-speed"><option value="1">1×</option><option value="0.7">0.7×</option><option value="1.4">1.4×</option></select></label>
               <label class="playback-position">Position <input id="playback-position" type="range" min="0" max="1000" value="0" /></label>
             </div>
-            <ol id="sequence-list" class="sequence-list"><li class="sequence-empty">Reveal beta to see the moves.</li></ol>
+            <ol id="sequence-list" class="sequence-list"></ol>
             <details id="planner-debug" class="planner-debug" hidden><summary>Planner diagnostics</summary><pre id="planner-diagnostics"></pre></details>
-            <div class="model-note"><span class="note-mark">⌁</span><p id="beta-note">Beta shows a suggested sequence for one modeled climber. Reach and grip vary by climber.</p></div>
-            <div class="result-footer"><i></i> COMMUNITY DATA · 40° <span>BoardLib</span></div>
+            <p id="beta-note" class="model-note"></p>
+            </div>
           </aside>
         </section>
         </section>

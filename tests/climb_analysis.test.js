@@ -4,6 +4,7 @@ const Calibration = require('../analysis/calibration');
 const Video = require('../analysis/video_player');
 const Model = require('../analysis/analysis_model');
 const Reconstruction = require('../analysis/reconstruction');
+const { prepareReview } = require('../scripts/import_tb2_reviews.cjs');
 const Feedback = require('../analysis/feedback_engine');
 const IK = require('../ik');
 const Board = require('../board_3d');
@@ -89,6 +90,25 @@ test('a fitted body retains confirmed contacts and uses the supplied height',()=
   assert.ok(pose.boneError<1.6);
   const shorter=Reconstruction.fit({image,world},calibration,contacts,holds,150);
   assert.ok(Math.abs(pose.points.leftHip.x-pose.points.rightHip.x)>Math.abs(shorter.points.leftHip.x-shorter.points.rightHip.x)+.7);
+
+  const saved = {
+    schemaVersion: 1, board: { layout: 'TB2 Mirror', sizeInches: [144, 144], angleDeg: 40 },
+    video: { name: 'fixture.mp4', width: 720, height: 720, duration: 2 },
+    climber: { heightCm: 174 }, calibration: { corners: square },
+    frames: [{ t: 0.2, image, world }, { t: 0.6, image: null, world: null }, { t: 1.1, image, world }],
+    edits: [{ limb: 'leftHand', id: '1', start: 0, end: 1 }],
+    contacts,
+  };
+  const source = { dataset: 'Fixture', license: 'fixture permission', participant_group: 'test',
+    rights: { training_permitted: true } };
+  const reviewed = prepareReview({ sequence_id: 'review-test', source }, saved, holds);
+  assert.equal(reviewed.source.board.angleDeg, 40);
+  assert.deepEqual(reviewed.frames.map(f => f.t_sec), [0.2, 1.1]);
+  assert.deepEqual(reviewed.frames[0].contacts, { left_hand: { hold_id: '1' } });
+  close(reviewed.frames[0].joints_world_m.leftHand[2], 1.7 * 0.0254);
+  assert.deepEqual(reviewed.frames[1].contacts, {});
+  assert.throws(() => prepareReview({ sequence_id: 'review-test', source: { ...source, rights: {} } }, saved, holds),
+    /training permission/);
 });
 
 test('static forces balance gravity, retain bounded loads, and suppress unreliable frames',()=>{

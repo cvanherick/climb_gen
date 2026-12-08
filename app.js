@@ -13,6 +13,7 @@
   let lastLoadReportAt=-Infinity;
   const loadRows=new Map();
   let analysisView, activeView = 'home';
+  let tb2Step = 'settings';
   let holdProfileRevision = 0;
   let dataset, routeGenerator, generatedCount = 0, betaFrame = 0, betaPaused = false, betaPlaybackIndex = 0, betaResult = null, betaAlternatives = [], activeBetaIndex = 0, currentPose = null, generating = false, currentProblem = null;
 
@@ -243,23 +244,25 @@
     const climbStyle = $('style-select').value;
     const typedName = $('climb-name').value.trim();
     const climbName = typedName || `Climb ${String(generatedCount + 1).padStart(2, '0')}`;
+    const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
     const candidate = await routeGenerator.generatePlayable(
       { grade: targetGrade, name: climbName, sequence: generatedCount, style: climbStyle },
       (variant) => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
-        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle,
+        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, movementIntent: variant.source.movementIntent,
       }),
-      { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3, onProgress: (attempt, total) => {
-        $('board-status').textContent = `Checking route ${attempt} of ${total}`;
-        $('generate-button').querySelector('span:nth-child(2)').textContent = `Checking variant ${attempt}/${total}…`;
-      } },
+      { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3,
+        assessMotion: plan => ClimbGenAnimation.create(plan, anchors, { probe: true }),
+        onProgress: (attempt, total) => {
+          $('tb2-generation-status').textContent = `Checking climb ${attempt} of ${total}…`;
+        },
+      },
     );
     return {
       holds: routeHolds(candidate),
       source: candidate.source,
-      changed: candidate.changed,
-      evaluation: candidate.evaluation,
       style: climbStyle,
-      styleFit: candidate.styleFit,
+      styleMatched: candidate.styleMatched,
+      movementFit: candidate.movementFit,
       name: climbName,
       betaPlan: candidate.betaPlan,
     };
@@ -269,20 +272,16 @@
     currentProblem = problem;
     generatedCount++;
     $('route-title').textContent = problem.name;
-    $('route-grade').textContent = `Target ${problem.source.grade}`;
+    $('route-grade').textContent = `${problem.source.grade} target`;
+    const style = ClimbGenRouteGenerator.styles[problem.style];
     const intent = problem.source.movementIntent;
-    const gradeEstimate = problem.evaluation ? `Estimated grade ${problem.evaluation.predictedGrade}.` : '';
-    $('route-copy').textContent = `${intent ? 'Movement focus · ' + intent + '. ' : ''}${gradeEstimate}`;
+    $('route-copy').textContent = problem.style === 'any'
+      ? (problem.movementFit >= .35 ? `Movement · ${intent}` : `Setting target · ${intent}`)
+      : (problem.styleMatched ? style.label : `Closest fit for ${style.label.toLowerCase()}`);
     $('beta-note').textContent = problem.style === 'dynamic'
-      ? 'Dyno-like routes keep at most three middle hand holds and two footholds, favoring longer reach-checked moves. The animation does not model jumping or momentum.'
-      : problem.style === 'static'
-        ? 'Static style favors shorter, controlled reaches.'
-        : 'Beta shows a suggested sequence for one modeled climber. Reach and grip vary by climber.';
-    $('hold-count').textContent = problem.holds.length;
-    $('move-count').textContent = '—';
-    $('data-count').textContent = dataset.filtered_routes.toLocaleString();
-    $('beta-status').textContent = 'BETA HIDDEN';
-    $('beta-button').hidden = false;
+      ? 'The replay models the reach with planted support. A real dyno can use momentum and release contacts.'
+      : 'Suggested beta for one modeled climber.';
+    $('beta-details').hidden = true;
     $('beta-button').disabled = false;
     $('beta-button').textContent = 'Reveal beta';
     $('playback-controls').hidden = true;
@@ -297,18 +296,12 @@
     betaPlaybackIndex = 0;
     $('board-status').textContent = 'Problem ready';
     $('board-status').classList.add('ready');
-    $('board-hint').classList.add('hidden');
-    const list = $('sequence-list');
-    list.replaceChildren(sequenceItem(null, null, 'Hidden until revealed', 'empty'));
+    $('sequence-list').replaceChildren();
+    showTB2Step('result');
     drawBoard(problem, -1);
   }
   function sequenceItem(number, id, label, role) {
     const li = document.createElement('li');
-    if (id == null) {
-      li.className = 'sequence-empty';
-      li.textContent = label;
-      return li;
-    }
     const hold = holdMap.get(String(id));
     li.dataset.holdId = id;
     li.innerHTML = `<span class="step-number">${number == null ? '·' : String(number).padStart(2, '0')}</span><i class="step-dot ${role}"></i><span class="step-hold">${hold.label} <small>#${id}</small></span><span class="step-limb">${label}</span>`;
@@ -321,9 +314,12 @@
     const button = $('beta-button');
     button.disabled = true;
     button.textContent = 'Planning contacts…';
+    $('beta-details').hidden = false;
     $('beta-status').textContent = 'SEARCHING CONTACT STATES';
     const revision = holdProfileRevision, problem = currentProblem;
-    Promise.resolve(problem.betaPlan || ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style })).then((result) => {
+    Promise.resolve(problem.betaPlan || ClimbGenPlanner.planAsync(problem, holdMap, {
+      style: problem.style, movementIntent: problem.source.movementIntent,
+    })).then((result) => {
       if (revision !== holdProfileRevision || problem !== currentProblem) return;
       if (!result.ok) {
         button.disabled = false;
@@ -338,7 +334,6 @@
       $('playback-alternative').disabled = betaAlternatives.length < 2;
       $('playback-alternative').textContent = betaAlternatives.length > 1 ? `Beta 1 / ${betaAlternatives.length} · next` : 'One beta found';
       currentProblem.betaSteps = result.steps;
-      $('move-count').textContent = result.steps.length;
       $('sequence-list').replaceChildren(...result.steps.map((step, i) => sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand')));
       $('planner-diagnostics').textContent = JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', stability: 'heuristic estimate only', physical: 'unverified; no force, friction, grip, collision, or fall simulation' }, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, supportPolygonApproximation: result.initialPose.diagnostics.supportHull, approximateStabilityCost: result.diagnostics.maxEstimatedStabilityCost, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
       $('planner-debug').hidden = false;
@@ -385,7 +380,9 @@
       return;
     }
     const step = betaResult.steps[frame.stepIndex];
-    $('beta-status').textContent = `${frame.stepIndex + 1}/${betaResult.steps.length} · ${step.label} · ${frame.phase}`;
+    const message = `${frame.stepIndex + 1}/${betaResult.steps.length} · ${step.label} · ${frame.phase}`;
+    const status = $('beta-status');
+    if (status.textContent !== message) status.textContent = message;
   }
   function playBeta(startIndex = 0, resume = false) {
     if (!betaResult?.ok) return;
@@ -439,48 +436,53 @@
     currentProblem.betaPlan = betaResult;
     currentProblem.betaSteps = betaResult.steps;
     $('playback-alternative').textContent = `Beta ${activeBetaIndex + 1} / ${betaAlternatives.length} · next`;
-    $('move-count').textContent = betaResult.steps.length;
     $('sequence-list').replaceChildren(...betaResult.steps.map((step, i) => sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand')));
     playBeta(0);
   });
   $('planner-debug').addEventListener('toggle', () => {
     if (currentProblem && currentPose) drawBoard(currentProblem, betaClock.elapsed >= betaTimeline?.duration ? -1 : betaPlaybackIndex, currentPose);
   });
-  function makeProblem() {
+  function showTB2Step(step) {
+    tb2Step = step;
+    $('tb2-setup').hidden = step === 'result';
+    $('tb2-settings').hidden = step !== 'settings';
+    $('tb2-name').hidden = step !== 'name';
+    $('tb2-result').hidden = step !== 'result';
+    $('tb2-new').hidden = step !== 'result';
+    if (activeView !== 'tb2') return;
+    if (step === 'result') $('route-title').focus({ preventScroll: true });
+    else $(step === 'name' ? 'climb-name' : 'style-select').focus();
+  }
+  function makeProblem(event) {
+    event.preventDefault();
     const button = $('generate-button');
-    if (generating) return;
-    if (!dataset) { showLoadError(); return; }
+    if (generating || tb2Step !== 'name') return;
+    if (!routeGenerator) { showLoadError(); return; }
     generating = true;
     button.disabled = true;
-    button.querySelector('span:nth-child(2)').textContent = 'Finding a route…';
-    $('board-status').classList.remove('ready');
-    $('board-status').textContent = 'Finding a problem…';
+    $('tb2-back').disabled = true;
+    $('climb-name').readOnly = true;
+    button.textContent = 'Generating…';
+    $('tb2-generation-status').textContent = 'Finding a climb…';
     window.setTimeout(async () => {
       try {
-        const result = await sampleProblem();
-        if (!result) {
-          $('board-status').textContent = 'NO ROUTE FOUND';
-          $('route-copy').textContent = 'Could not find a reachable route. Try Generate again.';
-        } else renderResult(result);
+        renderResult(await sampleProblem());
+        $('tb2-generation-status').textContent = '';
       } catch (error) {
         console.error('ClimbGen route generation failed', error);
-        $('board-status').textContent = 'GENERATION ERROR';
-        $('beta-status').textContent = 'TRY AGAIN';
-        const detail = error && typeof error.message === 'string' ? ` (${error.message})` : '';
-        $('route-copy').textContent = `The route could not be generated${detail}. Please try again.`;
+        $('tb2-generation-status').textContent = 'No reachable climb found. Try again or change the style or grade.';
       } finally {
         generating = false;
         button.disabled = false;
-        button.querySelector('span:nth-child(2)').textContent = 'Generate problem';
+        $('tb2-back').disabled = false;
+        $('climb-name').readOnly = false;
+        button.textContent = 'Generate climb';
       }
     }, 40);
   }
   $('beta-button').addEventListener('click', revealBeta);
   function showLoadError() {
-    $('board-status').textContent = 'DATA NOT LOADED';
-    $('beta-status').textContent = 'DATA ERROR';
-    $('route-copy').textContent = 'The bundled TB2 data could not be loaded. Reload the page and try again.';
-    $('generate-button').disabled = false;
+    $('tb2-generation-status').textContent = 'TB2 data could not load. Reload the page to try again.';
   }
 
   function initHoldProfiles() {
@@ -522,10 +524,10 @@
         $('beta-button').disabled = false;
         $('beta-button').textContent = 'Replan beta with updated directions';
         $('beta-status').textContent = 'DIRECTIONS UPDATED · REPLAN BETA';
+        $('beta-details').hidden = true;
         $('playback-controls').hidden = true;
         $('planner-debug').hidden = true;
-        $('sequence-list').replaceChildren(sequenceItem(null, null, 'Reveal beta to update contacts', 'empty'));
-        $('move-count').textContent = '—';
+        $('sequence-list').replaceChildren();
       }
       preview(); drawBoard(currentProblem);
     };
@@ -878,6 +880,7 @@
     const context = $('context-tag');
     context.hidden = view === 'home';
     context.textContent = {tb2:'TENSION BOARD 2 · 40° MIRROR', photo:'PHOTO WALL · LOCAL', analysis:'TB2 CLIMB ANALYSIS'}[view] || '';
+    if (view === 'tb2') showTB2Step(tb2Step);
     if (view === 'photo') $('photo-file').focus({ preventScroll: true });
     if (view === 'analysis') analysisView?.open();
   }
@@ -891,7 +894,27 @@
   $('tb2-home').addEventListener('click', () => setActiveView('home'));
   $('photo-home').addEventListener('click', () => setActiveView('home'));
   setActiveView('home');
-  $('generate-button').addEventListener('click', makeProblem);
+  $('tb2-settings').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!routeGenerator || generating) return;
+    const style = ClimbGenRouteGenerator.styles[$('style-select').value].label;
+    const grade = $('grade-select').value;
+    $('tb2-selection').textContent = `${style} · ${grade === 'any' ? 'Any grade' : grade}`;
+    $('tb2-generation-status').textContent = '';
+    showTB2Step('name');
+  });
+  $('tb2-back').addEventListener('click', () => {
+    $('tb2-generation-status').textContent = '';
+    showTB2Step('settings');
+  });
+  $('tb2-new').addEventListener('click', () => {
+    cancelAnimationFrame(betaFrame);
+    betaPaused = true;
+    betaClock.pause();
+    $('climb-name').value = '';
+    showTB2Step('settings');
+  });
+  $('tb2-name').addEventListener('submit', makeProblem);
   try {
     dataset = window.CLIMBGEN_DATA;
     if (!dataset?.placements?.length || !dataset?.routes?.length) throw new Error('Bundled TB2 data is missing');
@@ -899,16 +922,19 @@
     ClimbGenHoldSpectrum.apply(holdMap);
     initHoldProfiles();
     routeGenerator = ClimbGenRouteGenerator.create(dataset);
+    const styles = ClimbGenRouteGenerator.styles;
+    $('style-select').replaceChildren(...Object.entries(styles).map(([id, style]) => new Option(style.label, id)));
+    function describeStyle() {
+      $('style-description').textContent = styles[$('style-select').value].description;
+    }
+    $('style-select').addEventListener('change', describeStyle);
+    describeStyle();
     $('board-3d-toggle').disabled = !holdGeometry;
-    $('route-copy').textContent = `${dataset.filtered_routes.toLocaleString()} real TB2 climbs`;
-    $('route-grade').textContent = '40° · TB2 Mirror';
-    $('data-count').textContent = dataset.filtered_routes.toLocaleString();
     drawBoard();
-    $('generate-button').disabled = false;
+    $('tb2-continue').disabled = false;
   } catch (error) {
+    console.error('ClimbGen TB2 initialization failed', error);
     showLoadError();
-    const detail = window.CLIMBGEN_LOAD_ERROR || error?.message;
-    if (detail) $('route-copy').textContent += ` (${detail})`;
   }
   try {
     analysisView = ClimbGenAnalysisUI.init(holdMap, holdGeometry);

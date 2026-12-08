@@ -1,5 +1,6 @@
 /* Deterministic contact animation with continuous, contact-constrained poses. */
 (function (root, factory) {
+  if (!root.CLIMBGEN_SETTING_DATA && typeof require === 'function') require('./data/tb2-setting-data');
   const api = factory(root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null));
   root.ClimbGenAnimation = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -29,7 +30,7 @@
     };
     return footScore('leftFoot') < footScore('rightFoot') ? 'leftFoot' : 'rightFoot';
   }
-  function create(plan, placements, { overhangDeg = 40 } = {}) {
+  function create(plan, placements, { overhangDeg = 40, probe = false, pacing = globalThis.CLIMBGEN_SETTING_DATA?.pacing } = {}) {
     if (!plan?.ok || !plan.initialPose || !plan.initialContacts) throw new Error('A contact plan is required for playback.');
     const segments = [];
     // Only one virtual endpoint changes per frame. Keep the installed board
@@ -37,6 +38,7 @@
     const frameMap = new Map(placements instanceof Map ? placements : Object.entries(placements));
     const wallAngle = overhangDeg * Math.PI / 180;
     const gravityDown = Math.cos(wallAngle), gravityOut = Math.sin(wallAngle);
+    let checked = 0, outside = 0, risk = 0;
     function hangingStance(body, stance) {
       const left = IK.lookup(placements, stance.leftFoot), right = IK.lookup(placements, stance.rightFoot);
       const leftHand = IK.lookup(placements, stance.leftHand), rightHand = IK.lookup(placements, stance.rightHand);
@@ -84,11 +86,36 @@
       segment.after = hangingStance(segment.endTorso, step.contacts);
       segment.rockOver = segment.highStep * signed((to.x - step.pose.torso.x) * 0.28, 3.5);
       segment.release = segment.isHand ? 0.24 : 0.27 + segment.highStep * 0.05;
-      segment.catch = segment.isHand ? 0.81 : 0.76;
+      const reference = pacing?.[segment.isHand ? 'hand' : 'foot']?.medianMs;
+      const defaultCatch = segment.isHand ? 0.81 : 0.76;
+      // The labeled transfer gap supplies a weak timing prior. Keep the
+      // board-specific preparation and let the actual joint path limit speed.
+      const tempo = (reference ?? 0) * (0.72 + .28 * distance / 23) / duration;
+      segment.catch = reference ? Math.max(segment.release + .3, Math.min(.88,
+        mix(defaultCatch, segment.release + tempo, .65))) : defaultCatch;
+      segment.wallClearance = segment.isHand ? 2.4 : 2.4 + 1.2 * segment.highStep;
+      if (probe) {
+        segment.strength = .5;
+        segment.handDetour = 0;
+        // Score a cheap path through the raised holds. The full replay still
+        // searches elbow bends and swing arcs after the route is selected.
+        const keyframes = index === 0 ? [0, .35, .65, 1] : [.35, .65, 1];
+        for (const t of keyframes) {
+          const diag = framePose(segment, t, true).diagnostics;
+          const clipped = diag.minArmClearance < -.15;
+          outside += Number(clipped);
+          risk += Math.min(3, diag.bodyCollision * .8 + 2 * diag.maxSegmentResidual
+            + Math.max(0, diag.maxAngleViolationDeg - 10) / 35);
+          checked++;
+        }
+        contacts = { ...step.contacts };
+        previous = step.pose;
+        continue;
+      }
       // Straight contact interpolation can pass through a hip or shoulder,
       // folding the limb nearly to zero and spinning the joint. Search gentle
       // side arcs once, penalizing joint-limit violations and abrupt rotation.
-      let bestCost = Infinity,bestCollision=Infinity;
+      let bestCost = Infinity,bestCollision=Infinity, bestResidual=Infinity;
       // Reduce body travel on tightly stretched stances. Keep the unshifted
       // trajectory available when any extra loading would overextend a limb.
       const jointKey = step.limb.replace('Hand', 'Elbow').replace('Foot', 'Knee');
@@ -115,14 +142,15 @@
           }
           prior = pose;
         }
-        return {cost:cost + peakResidual * 1500 + peakJointTravel ** 2 * 2,peakCollision};
+        return {cost:cost + peakResidual * 1500 + peakJointTravel ** 2 * 2,peakCollision,peakResidual};
       }
-      let bestArc = 0, bestStrength = 0, bestDetour=0;
+      let bestArc = 0, bestStrength = 0, bestDetour=0, bestClearance=segment.wallClearance;
       function consider(strength,amplitude,detour) {
         const result=pathCost(strength,amplitude,detour);
         if(result.cost<bestCost) {
-          bestCost=result.cost;bestCollision=result.peakCollision;
+          bestCost=result.cost;bestCollision=result.peakCollision;bestResidual=result.peakResidual;
           bestArc=segment.arc;bestStrength=strength;bestDetour=detour;
+          bestClearance=segment.wallClearance;
         }
       }
       for (const strength of [1, 0.5, 0]) {
@@ -132,9 +160,19 @@
         const currentArc=bestArc/segment.side,currentStrength=bestStrength;
         for(const detour of [-5,5,-9,9]) for(const arc of [currentArc,0]) consider(currentStrength,arc,detour);
       }
+      if(bestCollision>.22 || bestResidual>.12) {
+        const arc=bestArc/segment.side, strength=bestStrength, detour=bestDetour;
+        // More clearance is useful around a protruding hold, but it can
+        // also pull the limb toward the face or fold it back into the hip.
+        for(const depth of [1.1, 3.8]) {
+          segment.wallClearance=depth;
+          for(const amplitude of [arc, 0]) consider(strength,amplitude,detour);
+        }
+      }
       segment.arc = bestArc;
       segment.strength = bestStrength;
       segment.handDetour=bestDetour;
+      segment.wallClearance=bestClearance;
       // Key the bend planes separately from the contact path. Smooth
       // the bend angle rather than the joint positions to preserve links.
       const bendsAt = Array.from({length:65},(_,i)=>framePose(segment,i/64,true).bendOffsets);
@@ -156,7 +194,7 @@
         const nextPose = framePose(segment, i / 128, true);
         let interval = duration / 128;
         for (const key of trackedJoints) {
-          const speedLimit = key === 'pelvis' ? 42 : key.endsWith('Foot') || key.endsWith('Knee') ? 66 : 84;
+          const speedLimit = key === 'pelvis' ? 40 : key.endsWith('Foot') || key.endsWith('Knee') ? 60 : 75;
           interval = Math.max(interval, jointTravel(nextPose, priorPose, key) * 1000 / speedLimit);
         }
         intervals.push(interval);
@@ -209,8 +247,7 @@
       const moving = airborne ? {
         x: mix(segment.from.x, segment.to.x, reachT) + segment.arc * clearance,
         y: mix(segment.from.y, segment.to.y, reachT) + clearance*(segment.isHand ? segment.handDetour : 3.2 * amount),
-        z: mix(segment.from.z || 0, segment.to.z || 0, reachT)
-          + (segment.isHand ? 2.4 : 2.4 + 1.2 * segment.highStep) * segment.stride * clearance,
+        z: mix(segment.from.z || 0, segment.to.z || 0, reachT) + segment.wallClearance * segment.stride * clearance,
       } : t <= segment.release ? segment.from : segment.to;
       if(airborne && segment.isHand && segment.from.gripPatch && segment.to.gripPatch) {
         moving.gripPatch={...moving,width:mix(segment.from.gripPatch.width,segment.to.gripPatch.width,reachT)};
@@ -260,6 +297,7 @@
         ? segment.isHand ? 'reach' : 'place foot' : 'settle';
       return { pose, stepIndex: segment.index, done: time >= total, phase, elapsed: time };
     }
+    if (probe) return { cost: risk / Math.max(1, checked), frames: checked, clippingShare: outside / Math.max(1, checked) };
     return { sample, duration: total, segments };
   }
   // Playback time is independent of render frequency and survives pause/speed
