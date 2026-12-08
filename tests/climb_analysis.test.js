@@ -30,6 +30,17 @@ test('four board corners define a reversible projective calibration',()=>{
   assert.throws(()=>Calibration.calibrate([square[0],square[2],square[1],square[3]]),/clockwise/);
 });
 
+test('corner marks can be entered in either row or perimeter order after the upper left',()=>{
+  const [upperLeft,upperRight,lowerRight,lowerLeft]=projectCorners;
+  for (const marks of [[upperLeft,upperRight,lowerLeft,lowerRight],[upperLeft,lowerLeft,lowerRight,upperRight]]) {
+    const ordered=Calibration.orderCorners(marks);
+    assert.deepEqual(ordered,projectCorners);
+    assert.deepEqual(Calibration.calibrate(ordered).project(72,144),Calibration.calibrate(projectCorners).project(72,144));
+  }
+  assert.throws(()=>Calibration.orderCorners([upperLeft,upperRight,lowerLeft,upperRight]),/distinct outside corners/);
+  assert.throws(()=>Calibration.orderCorners([upperLeft,upperRight,lowerLeft]),/all four corners/);
+});
+
 test('timestamps, smoothing, visibility, and missing observations survive pose sampling',()=>{
   const raw=(t,x,visibility=.98)=>({t,image:Array.from({length:33},()=>({x,y:.4,z:0,visibility})),world:null});
   const frames=Model.smooth([raw(0,.1),raw(.086,.37,.4),raw(.17,.31),{t:.255,image:null,world:null},raw(.345,.44)]);

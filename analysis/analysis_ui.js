@@ -112,7 +112,7 @@
       $('run').textContent=calibration ? (session ? 'Analyze again' : 'Analyze climb') : 'Analyze movement only';
       $('calibrate').disabled=value || restoring || Boolean(draft);
       $('corner-reset').disabled=value || restoring;
-      $('corner-apply').disabled=value || restoring || !preview;
+      $('corner-apply').disabled=value || restoring || !draft;
       $('corner-undo').disabled=value || restoring || !draft?.length;
       $('corner-cancel').disabled=value || restoring;
       $('skip-align').disabled=value || restoring;
@@ -413,12 +413,13 @@
       event.preventDefault(); webglUnavailable=true; syncMode(); player.refresh();
     });
     function calibrationUI() {
-      const names=['upper left','upper right','lower right','lower left'];
       $('calibration-status').textContent=draft?.length===4
         ? preview ? 'Check the projected holds, then confirm your corners. To adjust a corner, select it or press 1–4 and use the arrow keys.'
           : alignmentError+' Select a corner to move it, or undo the last corner.'
         : draft ? (video.readyState<2 ? 'If the preview is blank, press Play and pause on a clear view of the board. ' : '')+
-          'Mark the '+names[draft.length]+' corner. Click or tap the video, or use the arrow keys and Enter.':
+          (draft.length===0 ? 'Mark the upper-left corner first. Then mark the other three corners in any order.' :
+            draft.length+' of 4 corners marked. Mark the remaining corners in any order.')+
+          ' To use the keyboard, move the cursor with the arrow keys and press Enter.':
         calibration?'Board aligned. Check that the projected points line up with the holds.':'Mark the corners of the full board face to identify contacts.';
       $('calibrate').textContent=calibration?'Correct board corners':'Mark board corners';
       $('calibrate').hidden=Boolean(draft);
@@ -437,7 +438,10 @@
     function refreshDraft() {
       preview=null;alignmentError='';
       try {
-        if(draft?.length===4) preview=root.ClimbGenCalibration.calibrate(draft,metadata.width/metadata.height);
+        if(draft?.length===4) {
+          const ordered=root.ClimbGenCalibration.orderCorners(draft);
+          preview={...root.ClimbGenCalibration.calibrate(ordered,metadata.width/metadata.height), corners:ordered};
+        }
       } catch(error) { alignmentError=error.message; }
       calibrationUI();player.refresh();
     }
@@ -462,8 +466,13 @@
       showScreen('track');
     });
     $('corner-apply').addEventListener('click',()=>{
-      if(!preview)return;
-      calibration=preview;corners=draft;draft=null;selectedCorner=null;
+      if(!preview) {
+        const status=$('calibration-status');
+        if (draft?.length<4) status.textContent='Mark all four corners before continuing. '+draft.length+' of 4 marked.';
+        status.focus();
+        return;
+      }
+      calibration=preview;corners=preview.corners;draft=null;selectedCorner=null;
       $('show-holds').checked=true;
       refreshDraft();rebuild();
       setStatus(session ? 'Board alignment updated. Contact and load estimates refreshed.' : 'Board aligned. Confirm your height and analyze the clip.');
@@ -503,7 +512,7 @@
       } else if (event.key==='Enter' && draft.length<4) {
         draft.push({...(calibrationCursor ?? starterCorners[draft.length])});
         calibrationCursor=starterCorners[draft.length] ?? null;
-      } else if (event.key==='Enter' && preview) {
+      } else if (event.key==='Enter' && draft.length===4) {
         $('corner-apply').click(); event.preventDefault(); return;
       } else if (event.key==='Escape') {
         $('corner-cancel').click(); event.preventDefault(); return;
@@ -1037,11 +1046,16 @@
         }
       }
       if (draft && calibrationCursor) dot(calibrationCursor,4,'#fff5ce');
-      if (draft) draft.forEach((p,i)=>{
-        dot(p,i===selectedCorner?10:7,i===selectedCorner?gold:'#b8ef66'); idAt(String(i+1),p);
-        if(i) line(draft[i-1],p,'#b8ef66',3,[6,4]);
-        if(i===3) line(p,draft[0],'#b8ef66',3,[6,4]);
-      });
+      if (draft) {
+        const outline=preview?.corners??draft;
+        outline.forEach((p,i)=>{
+          if(i) line(outline[i-1],p,'#b8ef66',3,[6,4]);
+          if(i===3) line(p,outline[0],'#b8ef66',3,[6,4]);
+        });
+        draft.forEach((p,i)=>{
+          dot(p,i===selectedCorner?10:7,i===selectedCorner?gold:'#b8ef66'); idAt(String(i+1),p);
+        });
+      }
       if(frame?.image && $('show-pose').checked){
         for(const [a,b] of M.links){
           const p=frame.image[a],q=frame.image[b],certainty=Math.min(M.confidence(p),M.confidence(q));

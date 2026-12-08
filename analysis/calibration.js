@@ -27,14 +27,27 @@
     const w = h[6]*x + h[7]*y + h[8];
     return { x: (h[0]*x + h[1]*y + h[2])/w, y: (h[3]*x + h[4]*y + h[5])/w };
   }
+  function convexClockwise(points) {
+    return points.every((a,i)=>{
+      const b=points[(i+1)%4], c=points[(i+2)%4];
+      return (b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x)>.001;
+    });
+  }
+  function orderCorners(points) {
+    if (points.length !== 4 || points.some(p => !Number.isFinite(p?.x) || !Number.isFinite(p.y))) throw new Error('Mark all four corners.');
+    // The first mark identifies the upper left, even on a tilted image.
+    // Sort the perimeter clockwise in image coordinates, then rotate to it.
+    const center = points.reduce((sum,p)=>({x:sum.x+p.x/4,y:sum.y+p.y/4}),{x:0,y:0});
+    const angle = p=>Math.atan2(p.y-center.y,p.x-center.x);
+    const perimeter = [...points].sort((a,b)=>angle(a)-angle(b));
+    const first = perimeter.indexOf(points[0]);
+    const ordered = [...perimeter.slice(first),...perimeter.slice(0,first)];
+    if (!convexClockwise(ordered)) throw new Error('Use four distinct outside corners of the board face.');
+    return ordered;
+  }
   function calibrate(points, aspect = 1) {
     if (points.length !== 4 || points.some(p => ![p.x,p.y].every(Number.isFinite))) throw new Error('Mark all four corners.');
-    for (let i = 0; i < 4; i++) {
-      const a = points[i], b = points[(i+1)%4], c = points[(i+2)%4];
-      if ((b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x) <= .001) {
-        throw new Error('Mark the corners clockwise, starting at the upper left.');
-      }
-    }
+    if (!convexClockwise(points)) throw new Error('Mark the corners clockwise, starting at the upper left.');
     const h = homography(corners, points);
     const inverse = homography(points.map(p => [p.x,p.y]), corners.map(([x,y]) => ({x,y})));
     const unproject = (x, y) => transform(inverse, x, y);
@@ -72,7 +85,7 @@
     }
     return { project, unproject, lift, relative, focalKnown };
   }
-  const api = { calibrate };
+  const api = { calibrate, orderCorners };
   root.ClimbGenCalibration = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
 })(globalThis);
