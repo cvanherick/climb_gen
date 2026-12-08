@@ -113,8 +113,9 @@ test('local, Tension-derived data stays out of the shipped app and the repositor
   }
   const ignored = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8').split(/\r?\n/).map((line) => line.trim());
   assert.ok(ignored.includes('local/'), '.gitignore must ignore local/');
-  for (const name of fs.readdirSync(path.join(ROOT, 'data'))) {
-    const text = fs.readFileSync(path.join(ROOT, 'data', name), 'utf8');
-    assert.ok(!text.includes('"route_score"') && !text.includes('"pull_basis"'), `data/${name} contains force-vector pipeline output`);
+  for (const entry of fs.readdirSync(path.join(ROOT, 'data'), { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const text = fs.readFileSync(path.join(ROOT, 'data', entry.name), 'utf8');
+    assert.ok(!text.includes('"route_score"') && !text.includes('"pull_basis"'), `data/${entry.name} contains force-vector pipeline output`);
   }
 });
