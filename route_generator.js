@@ -389,8 +389,8 @@
     }
     indexRoutes(communityRoutes, communityHands, communitySubsets);
     indexRoutes(data.generated || [], seedHands, seedSubsets);
-    function novel(holds, key, excludeSeeds = false) {
-      if (fingerprints.has(hash(key)) || communityHands.has(key) || communitySubsets.has(key) || inCommunitySubset(key) || seenHands.has(key)) return false;
+    function novel(holds, key, excludeSeeds = false, named = false) {
+      if (fingerprints.has(hash(key)) || communityHands.has(key) || communitySubsets.has(key) || inCommunitySubset(key) || (!named && seenHands.has(key))) return false;
       if (excludeSeeds && (seedHands.has(key) || seedSubsets.has(key))) return false;
       return oneHandRemoved(holds, mirror).every(subset =>
         !communityHands.has(subset) && !communitySubsets.has(subset) && !fingerprints.has(hash(subset))
@@ -403,6 +403,12 @@
     ]));
     const seen = new Set(), seenHands = new Set(), recentRoutes = [];
     const salt = options.salt ?? `${Date.now()}-${Math.random()}`;
+    // A named climb ignores the session salt and history: the same name, grade and
+    // style give the same climb in any session (for the same data and code).
+    const nameKey = (name) => String(name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const seedText = ({ named, name, grade, style, sequence }) => named
+      ? `named-v1|${nameKey(name)}|${grade}|${style}|${sequence}`
+      : `${salt}|${name}|${grade}|${style}|${sequence}`;
     const weightedPick = (items, weight, rng) => {
       const weights = items.map((item) => Math.max(0.0001, weight(item)));
       let n = rng() * weights.reduce((a, b) => a + b, 0);
@@ -507,10 +513,10 @@
       return .65 * mean(lengths.map(length => clamp01((54 - length) / 35)))
         + .35 * mean(reaches.map(step => clamp01(1 - (step.releaseSupportDistance ?? 12) / 30)));
     }
-    function choosePhrase(style, rng) {
+    function choosePhrase(style, rng, named = false) {
       if (styles[style]?.intent) return styles[style].intent;
       const choices = style === 'dynamic' ? phrases.slice(0, 3) : phrases;
-      const recent = recentRoutes.slice(-2).map(route => route.intent);
+      const recent = (named ? [] : recentRoutes.slice(-2)).map(route => route.intent);
       const fresh = choices.filter(phrase => !recent.includes(phrase));
       return weightedPick(fresh, phrase => {
         if (style === 'dynamic' && phrase === 'setup and reach') return 2;
@@ -521,7 +527,8 @@
     function middleHolds(holds) {
       return holds.filter(([, role]) => role === roles.hand).map(([id]) => id);
     }
-    function recentOverlap(holds) {
+    function recentOverlap(holds, named) {
+      if (named) return 0;
       const middle = middleHolds(holds).map(String);
       const reflected = middle.map(id => String(mirror.get(id) ?? id));
       return Math.max(0, ...recentRoutes.map(({ hands }) => Math.max(
@@ -532,24 +539,24 @@
       recentRoutes.push({ intent: route.source.movementIntent, hands: new Set(middleHolds(route.holds).map(String)) });
       if (recentRoutes.length > 8) recentRoutes.shift();
     }
-    function generate({ grade = 'any', name = '', sequence = 0, style = 'any', movementIntent } = {},
+    function generate({ grade = 'any', name = '', sequence = 0, style = 'any', movementIntent, named = false } = {},
       { composeLine = true, rememberResult = true, seedKind, reserve = true } = {}) {
-      const seed = hash(`${salt}|${name}|${grade}|${style}|${sequence}`);
+      const seed = hash(seedText({ named, name, grade, style, sequence }));
       const rng = randomFrom(seed);
       const chosenGrade = grade === 'any' ? grades[Math.floor(rng() * grades.length)] : grade;
       const templates = routesByGrade.get(chosenGrade) || [];
       if (!templates.length) throw new Error(`No quality-checked TB2 templates for ${chosenGrade}`);
       const gradeFrequency = frequencyByGrade.get(chosenGrade) || { 6: new Map(), 8: new Map() };
-      const phrase = movementIntent || choosePhrase(style, rng);
+      const phrase = movementIntent || choosePhrase(style, rng, named);
       const rankAttempts = Math.max(1, Math.floor(options.rankAttempts ?? 16));
       const ranked = [];
       const rankedSignatures = new Set();
       function rank(holds, source, changed, line) {
         const key = handSignature(holds, mirror);
-        if (rankedSignatures.has(key) || !novel(holds, key, true) || !assess(holds, placements).ok) return;
+        if (rankedSignatures.has(key) || !novel(holds, key, true, named) || !assess(holds, placements).ok) return;
         rankedSignatures.add(key);
         const evaluation = evaluator?.score(holds, placements, chosenGrade) || null;
-        const repeat = recentOverlap(holds);
+        const repeat = recentOverlap(holds, named);
         const intent = movementFit(line ?? handLine(holds, placements), phrase);
         const setterScore = (evaluation?.rankScore ?? 0) + 1.1 * intent - .85 * repeat;
         ranked.push({ holds, grade: chosenGrade, source, changed, signature: signature(holds), generatedOnDemand: true,
@@ -687,8 +694,10 @@
     async function generatePlayable(request, validate, config = {}) {
       const checks = config.maxChecks ?? 6;
       const style = request.style || 'any';
-      const rng = randomFrom(hash(`${salt}|${request.name}|${request.grade}|${style}|${request.sequence}|phrase`));
-      const movementIntent = request.movementIntent || choosePhrase(style, rng);
+      const named = Boolean(request.named);
+      const prompt = seedText({ named, name: request.name, grade: request.grade || 'any', style, sequence: named ? 0 : request.sequence });
+      const rng = randomFrom(hash(`${prompt}|phrase`));
+      const movementIntent = request.movementIntent || choosePhrase(style, rng, named);
       const grade = !request.grade || request.grade === 'any' ? grades[Math.floor(rng() * grades.length)] : request.grade;
       const modelSignatures = new Set();
       const modelCandidates = [];
@@ -701,13 +710,13 @@
           || !assess(holds, placements, { variableLength: record.model === 'transformer' }).ok) continue;
         if (style === 'dynamic' && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
         const key = handSignature(holds, mirror);
-        if (modelSignatures.has(key) || !novel(holds, key)) continue;
+        if (modelSignatures.has(key) || !novel(holds, key, false, named)) continue;
         modelSignatures.add(key);
         modelCandidates.push({
           holds, grade, signature: signature(holds), generatedOnDemand: true,
           evaluation: evaluator?.score(holds, placements, grade) || null,
           source: { grade, style, movementIntent, gradeConditioned: true, templateKind: record.model, model: record.model },
-          preview: movementFit(record.ordered ? orderedLine(holds) : handLine(holds, placements), movementIntent) - .8 * recentOverlap(holds),
+          preview: movementFit(record.ordered ? orderedLine(holds) : handLine(holds, placements), movementIntent) - .8 * recentOverlap(holds, named),
         });
       }
       const previewScore = c => (c.evaluation?.rankScore ?? 0) + .75 * c.preview;
@@ -721,7 +730,7 @@
       }
       const localChecks = config.requireModel ? 0 : checks;
       const playableScore = r => (r.evaluation?.rankScore ?? 0) + r.selectionScore
-        + (r.styleMatched ? .55 : 0) - .8 * recentOverlap(r.holds);
+        + (r.styleMatched ? .55 : 0) - .8 * recentOverlap(r.holds, named);
       async function check(candidate, attempt) {
         let betaPlan;
         try {
@@ -747,7 +756,7 @@
           const setting = forerun(candidate.holds, placements, plan, style, grade);
           const omissions = new Set((plan.skippedHandholds || []).map(String));
           const activeHolds = omissions.size ? candidate.holds.filter(([id]) => !omissions.has(String(id))) : candidate.holds;
-          const borrowed = omissions.size && !novel(activeHolds, handSignature(activeHolds, mirror));
+          const borrowed = omissions.size && !novel(activeHolds, handSignature(activeHolds, mirror), false, named);
           const score = (styles[style]?.intent ? 2.35 * fit : 1.0 * actualFit + 1.55 * fit)
             + .45 * Number(crux) + .88 * setting.score - .65 * (motion?.cost ?? 0) - .28 * omissions.size;
           return { plan, actualFit, motion, fit, crux, setting, score, borrowed };
@@ -769,7 +778,7 @@
         let candidate = modelChecks[attempt];
         if (!live) {
           try {
-            candidate = generate({ ...request, grade, movementIntent, sequence: Number(request.sequence || 0) * checks + localAttempt },
+            candidate = generate({ ...request, grade, movementIntent, sequence: named ? localAttempt : Number(request.sequence || 0) * checks + localAttempt },
               { composeLine: localAttempt < Math.ceil(checks * .7), rememberResult: false });
           } catch (error) {
             if (error?.code !== 'NO_CANDIDATE') throw error;

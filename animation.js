@@ -24,6 +24,9 @@
     const limb = segment.step.limb;
     const otherFoot = limb.startsWith('left') ? 'rightFoot' : 'leftFoot';
     if (limb.endsWith('Foot')) return otherFoot;
+    // With a foot flagged, the planted foot is the support.
+    if (segment.contacts.leftFoot == null) return 'rightFoot';
+    if (segment.contacts.rightFoot == null) return 'leftFoot';
     // Prefer the foothold underneath the intended weight transfer. At similar
     // distances, reaching off the same-side foot leaves a diagonal hand/foot base.
     const desiredX = mix(segment.startTorso.x, segment.to.x, 0.30);
@@ -339,9 +342,13 @@
     let contacts = { ...plan.initialContacts }, previous = solved.initial, total = 0;
     for (const [index, step] of plan.steps.entries()) {
       const keys = solved.moves[index];
-      const from = IK.contactAnchor(step.limb, IK.lookup(placements, contacts[step.limb]));
-      const to = IK.contactAnchor(step.limb, IK.lookup(placements, step.id));
-      const fromHold = IK.lookup(placements, contacts[step.limb]), toHold = IK.lookup(placements, step.id);
+      // A flagged foot's end of the move is its toe in that keyframe.
+      const flagFrom = contacts[step.limb] == null, flagTo = step.id == null;
+      const from = flagFrom ? PosePhysics.flagPoint(previous.v, step.limb, contacts, placements, overhangDeg)
+        : IK.contactAnchor(step.limb, IK.lookup(placements, contacts[step.limb]));
+      const to = flagTo ? PosePhysics.flagPoint(keys.settled.v, step.limb, step.contacts, placements, overhangDeg)
+        : IK.contactAnchor(step.limb, IK.lookup(placements, step.id));
+      const fromHold = flagFrom ? null : IK.lookup(placements, contacts[step.limb]), toHold = flagTo ? null : IK.lookup(placements, step.id);
       const distance = Math.hypot(to.x - from.x, to.y - from.y);
       const states = [previous.v, keys.release.v, keys.catch.v, keys.settled.v];
       const bodyDistance = Math.max(...states.slice(1).map((v, i) => Math.hypot(v[0] - states[i][0], v[1] - states[i][1], v[2] - states[i][2])));
@@ -350,7 +357,7 @@
       const segment = { index, step, from, to, fromProfile: fromHold?.profile, toProfile: toHold?.profile, contacts: { ...contacts },
         start: total, duration, isHand, side: step.limb.startsWith('left') ? -1 : 1, stride: Math.min(1, distance / 26),
         highStep: isHand ? 0 : clamp((to.y - from.y) / 20), release: isHand ? 0.24 : 0.27, catch: isHand ? 0.81 : 0.76,
-        states, keyframes: keys, arc: 0, handDetour: 0, dynamic: Boolean(keys.catch.dynamic) };
+        states, keyframes: keys, arc: 0, handDetour: 0, dynamic: Boolean(keys.catch.dynamic), flagFrom, flagTo };
       segment.release += segment.highStep * (isHand ? 0 : 0.05);
       segment.times = [0, segment.release, segment.catch, 1];
       segment.supportFoot = supportFootFor({ step, startTorso: { x: previous.v[0], y: previous.v[1] }, to, contacts: segment.contacts }, placements);
@@ -460,7 +467,12 @@
         bendPriors = { leftHand: keyedBends.leftHand, rightHand: keyedBends.rightHand };
         if (airborne && !segment.isHand) delete bendOffsets[segment.step.limb];
       }
-      const pose = IK.poseAt(torso, frameContacts, frameMap, { motion, jointsOnly, space, overhangDeg, bendOffsets, bendPriors, physics: true });
+      const { flag } = PosePhysics.inputs(v);
+      const pose = IK.poseAt(torso, frameContacts, frameMap, { motion, jointsOnly, space: { ...space, flag }, overhangDeg, bendOffsets, bendPriors, physics: true });
+      // A flagged foot carries no load at either end of its move.
+      if ((segment.flagFrom && t <= segment.release) || (segment.flagTo && t >= segment.catch)) {
+        pose.freeLimbs = [...(pose.freeLimbs || []), segment.step.limb];
+      }
       pose.contactIds = t < segment.catch ? segment.contacts : segment.step.contacts;
       return pose;
     }

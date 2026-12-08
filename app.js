@@ -128,9 +128,11 @@
       return;
     }
     updateRouteRings(route, Boolean($('hold-vectors')?.checked));
-    activeRing.style.display = step ? '' : 'none';
-    if (step) {
-      const target = holdMap.get(String(step.id)), p = point(target.x, target.y);
+    // A flag has no hold: mark where the foot is instead.
+    const target = step?.id != null ? holdMap.get(String(step.id)) : step && figure?.points?.[step.limb];
+    activeRing.style.display = target ? '' : 'none';
+    if (target) {
+      const p = point(target.x, target.y);
       activeRing.setAttribute('cx', p.x);
       activeRing.setAttribute('cy', p.y);
     }
@@ -255,13 +257,14 @@
     const typedName = $('climb-name').value.trim();
     const climbName = typedName || `Climb ${String(generatedCount + 1).padStart(2, '0')}`;
     const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-    const candidate = await routeGenerator.generatePlayable({ grade, name: climbName, sequence, style: climbStyle },
+    const candidate = await routeGenerator.generatePlayable({ grade, name: climbName, named: Boolean(typedName), sequence, style: climbStyle },
       variant => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
         maxExpanded: 420, beamWidth: 24, maxDepth: 26, style: climbStyle, movementIntent: variant.source.movementIntent,
-        allowSkipping: true, requiredHandIds: variant.source.cruxHolds,
+        allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: variant.source.cruxHolds,
       }), {
         maxChecks: 7, styleCandidates: 2, refineFeet: true,
-        assessMotion: plan => ClimbGenAnimation.create(plan, anchors, { probe: true }),
+        assessMotion: plan => plan.steps.some(step => step.id == null)
+          ? null : ClimbGenAnimation.create(plan, anchors, { probe: true }),
         onProgress: (attempt, total) => {
           $('tb2-generation-status').textContent = `Forerunning climb ${attempt} of ${total}…`;
         },
@@ -333,6 +336,11 @@
   }
   function betaRow(step, i, keyframes) {
     const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · unbalanced catch' : '';
+    if (step.id == null) {
+      const li = document.createElement('li');
+      li.innerHTML = `<span class="step-number">${String(i + 1).padStart(2, '0')}</span><i class="step-dot foot"></i><span class="step-hold">flag <small>no hold</small></span><span class="step-limb">${step.label} · flag${dynamic}</span>`;
+      return li;
+    }
     return sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}${dynamic}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand');
   }
   function plannerReport(result) {
@@ -393,7 +401,7 @@
       // The physics pass compares several betas; plan a wider set if needed.
       let result = problem.betaPlan;
       if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
-        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, allowSkipping: true, requiredHandIds: problem.source.cruxHolds,
+        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: problem.source.cruxHolds,
           numStartingStances: 2, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
       }
       if (stale()) return;

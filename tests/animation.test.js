@@ -32,7 +32,7 @@ test('sampled playback retains planted anchors, stable bend directions and fixed
       assert.ok(height('head')-height(part)>=IK.FOOT_BELOW_HEAD-1e-6);
     }
     for (const limb of Object.keys(segment.contacts)) {
-      if (limb === segment.step.limb) continue;
+      if (limb === segment.step.limb || segment.contacts[limb] == null) continue; // flagged foot
       const expected = placements.get(segment.contacts[limb]);
       assert.ok(Math.hypot(pose.points[limb].x - expected.x, pose.points[limb].y - expected.y) < 1e-9, `contact drift: ${limb}`);
       assert.equal(pose.depth[limb], 0, `planted contact lifted: ${limb}`);
@@ -65,6 +65,7 @@ test('sampled playback retains planted anchors, stable bend directions and fixed
   const last = timeline.sample(timeline.duration);
   assert.ok(last.done);
   for (const [limb, id] of Object.entries(plan.finalContacts)) {
+    if (id == null) continue; // flagged foot
     const expected = placements.get(id);
     assert.ok(Math.hypot(last.pose.points[limb].x - expected.x, last.pose.points[limb].y - expected.y) < 1e-9);
   }
@@ -133,7 +134,12 @@ test('a hand reach shifts weight off the hand before release, and a foot lifts b
 });
 
 test('the legacy scripted stance stays available for comparison', () => {
-  const { plan, placements } = fixture();
+  const { placements } = fixture();
+  // The scripted stance needs both feet on holds: plan without flags.
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);
+  const plan = Planner.plan({ holds: context.window.CLIMBGEN_DATA.generated[0].holds.map(([id, role]) => ({ id, role })) }, placements,
+    { maxExpanded: 500, beamWidth: 30, maxDepth: 24, allowFlags: false });
   const legacy = Animation.create(plan, placements, { legacy: true });
   assert.equal(legacy.keyframes, undefined);
   const frame = legacy.sample(legacy.duration / 2).pose;
@@ -189,18 +195,18 @@ test('a cross-body grip clears the head and neck without moving the hand', () =>
   assert.equal(pose.depth.leftHand, 1);
 });
 
-test('a high toe near the pelvis can keep its knee below and toward the wall', () => {
+test('a high toe near the pelvis is stepped onto like a steep stair: knee above the foot, thigh untwisted', () => {
   const placements = {
     lh: { x: -10, y: 59, z: 1 }, rh: { x: 12, y: 64, z: 1 },
     lf: { x: -1, y: 40, z: 1 }, rf: { x: -10, y: 18, z: 1 },
   };
   const contacts = { leftHand: 'lh', rightHand: 'rh', leftFoot: 'lf', rightFoot: 'rf' };
   const pose = IK.poseAt({ x: 0, y: 38, theta: -0.2 }, contacts, placements,
-    { space: { depth: 9, pitch: -0.24, hipYaw: 0.16, chestYaw: 0 } });
-  const { leftHip, leftKnee } = pose.points;
-  assert.ok(leftHip.y - leftKnee.y > 6);
-  assert.ok(Math.abs(leftHip.x - leftKnee.x) < 8);
-  assert.ok(pose.depth.leftKnee < pose.depth.leftHip);
+    { space: { depth: 9, pitch: -0.24, hipYaw: 0.16, chestYaw: 0 }, physics: true, bendOffsets: { leftFoot: 0, rightFoot: 0 } });
+  const height = key => Board.toWorld([pose.points[key].x, pose.points[key].y, pose.depth[key]])[1];
+  assert.ok(height('leftKnee') > height('leftFoot') + 2, 'the knee rises above the high foot');
+  const rotation = pose.diagnostics.jointAnglesDeg.leftHipRotation;
+  assert.ok(rotation > -50 && rotation < 75, `hip rotation ${rotation}`);
   assert.ok(pose.diagnostics.maxSegmentResidual < 0.01);
   assert.deepEqual(pose.points.leftFoot, { x: -1, y: 40 });
   assert.equal(pose.depth.leftFoot, 1);

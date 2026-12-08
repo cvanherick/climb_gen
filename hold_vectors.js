@@ -1,7 +1,7 @@
 /* Per-hold force vectors: the direction a hand pulls each hold, a tolerance
    cone, grip type, relative strength and hand/foot kind. The data is produced
-   locally (local/hold_vectors/, git-ignored) and is loaded at runtime only on
-   the developer's machine or by import; nothing here bundles it. */
+   locally (local/hold_vectors/, git-ignored). The app bundles the reviewed
+   Mirror file and can override it with local or imported vectors. */
 (function (root) {
   const STORAGE_KEY = 'climbgen-hold-vectors-v1';
   const DISABLED_KEY = 'climbgen-hold-vectors-disabled';
@@ -93,7 +93,6 @@
     } catch (_) { return null; }
   }
 
-  // A future bundled copy (data/tb2-hold-vectors.js) would define this global.
   const bundled = () => root.CLIMBGEN_HOLD_VECTORS || null;
 
   const api = { STORAGE_KEY, DISABLED_KEY, VECTOR_URL, isVectorDocument, normalize, toStorage, fromStorage, fetchLocal, bundled };

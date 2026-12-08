@@ -691,7 +691,7 @@
           {maxExpanded:550,beamWidth:30,maxDepth:32,allowSkipping:true,numStartingStances:2,signal:job.signal}
         );
         if(!job.signal.aborted && betaJob===job) {
-          $('beta-result').textContent=result.ok?'Model option using the observed holds · '+result.steps.map(s=>label[s.limb]+' #'+s.id).join(' → '):
+          $('beta-result').textContent=result.ok?'Model option using the observed holds · '+result.steps.map(s=>label[s.limb]+(s.id==null?' flag':' #'+s.id)).join(' → '):
             'No alternative was found for those estimated holds. Review the contact sequence and try again.';
         }
       } catch {

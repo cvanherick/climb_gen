@@ -198,3 +198,27 @@ test('the static Transformer pool covers every grade and style at multiple lengt
   assert.ok([...lengths].some(length=>length<3));
   assert.ok([...lengths].some(length=>length>5));
 });
+
+test('named model routes ignore session history and normalize the climb name', async () => {
+  require('../data/tb2-transformer-pool');
+  require('../data/tb2-hold-spectrum');
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);
+  const data = context.window.CLIMBGEN_DATA;
+  const options = {
+    modelCandidates: globalThis.CLIMBGEN_TRANSFORMER_POOL.routes.V5.static
+      .map(holds => ({ model: 'transformer', holds, ordered: true })),
+    requireModel: true, maxChecks: 3,
+  };
+  const validate = () => ({ ok: true, steps: [] });
+  const first = Generator.create(data, { salt: 'first-session' });
+  const second = Generator.create(data, { salt: 'second-session' });
+  const request = { grade: 'V5', style: 'static', name: ' One  Line ', named: true };
+  const a = await first.generatePlayable(request, validate, options);
+  await second.generatePlayable({ ...request, named: false, sequence: 5 }, validate, options);
+  const b = await second.generatePlayable({ ...request, name: 'one line', sequence: 40 }, validate, options);
+  const c = await first.generatePlayable({ ...request, sequence: 12 }, validate, options);
+  assert.equal(b.signature, a.signature);
+  assert.equal(c.signature, a.signature);
+  assert.equal(a.source.model, 'transformer');
+});

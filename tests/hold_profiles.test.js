@@ -61,6 +61,7 @@ test('planner consumes annotated placements and retains four contact endpoints',
   for (const step of plan.steps) {
     assert.ok(Number.isFinite(step.diagnostics.holdDirectionCost));
     for (const [limb,id] of Object.entries(step.contacts)) {
+      if (id == null) continue; // a flagged foot has no hold
       const contact=map.get(id);
       assert.ok(Math.hypot(step.pose.points[limb].x-contact.x,step.pose.points[limb].y-contact.y)<1e-9);
     }

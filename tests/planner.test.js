@@ -37,7 +37,9 @@ test('planner is deterministic on a bundled TB2 community route', () => {
   assert.equal(a.ok, true, a.reason);
   assert.deepEqual(a.steps.map((s) => [s.limb, s.id]), b.steps.map((s) => [s.limb, s.id]));
   assert.ok(a.initialContacts.leftHand && a.initialContacts.rightHand && a.initialContacts.leftFoot && a.initialContacts.rightFoot);
-  assert.ok(a.steps.every((step) => step.pose?.points && step.contacts?.[step.limb] === String(step.id)));
+  assert.ok(a.steps.every((step) => step.pose?.points && (step.id == null
+    ? step.movementType === 'flag' && step.contacts[step.limb] == null
+    : step.contacts?.[step.limb] === String(step.id))));
   assert.ok(a.expanded <= options.maxExpanded);
   assert.ok(a.steps.some((s) => s.limb.endsWith('Foot')));
   const finish = String(problem.holds.find(h => h.role === 7).id);
@@ -104,6 +106,22 @@ test('on-demand generator produces fresh quality-checked variants beyond the bun
     signatures.add(route.signature);
   }
   assert.equal(generator.countGenerated(), 100);
+});
+
+test('a named climb is the same in every session for the same grade and style', async () => {
+  const { data, placements } = loadData();
+  const plan = (candidate) => Planner.planAsync({ holds: candidate.holds.map(([id, role]) => ({ id, role })) }, placements, { maxExpanded: 500, beamWidth: 24, maxDepth: 24 });
+  const make = async (generator, request) => (await generator.generatePlayable({ named: true, ...request }, plan, { maxChecks: 8 })).signature;
+  const first = RouteGenerator.create(data, { salt: 'session-a' });
+  const second = RouteGenerator.create(data, { salt: 'session-b' });
+  // History in the second session must not change the result.
+  for (let sequence = 0; sequence < 3; sequence++) second.generate({ grade: 'V4', name: 'Other', sequence });
+  for (const style of ['any', 'dynamic']) {
+    const original = await make(first, { grade: 'V4', name: 'Moonrise', style, sequence: 0 });
+    assert.equal(await make(second, { grade: 'V4', name: '  moonrise ', style, sequence: 7 }), original, style);
+    assert.equal(await make(first, { grade: 'V4', name: 'Moonrise', style, sequence: 3 }), original, `${style} repeat`);
+    assert.notEqual(await make(first, { grade: 'V4', name: 'Sunset', style }), original, `${style} other name`);
+  }
 });
 
 test('one generated variant per selectable grade has low starts and a beta plan', async () => {
