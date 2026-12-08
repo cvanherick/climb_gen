@@ -37,7 +37,6 @@
     }
     const h = homography(corners, points);
     const inverse = homography(points.map(p => [p.x,p.y]), corners.map(([x,y]) => ({x,y})));
-    const project = (x, y) => transform(h, x, y);
     const unproject = (x, y) => transform(inverse, x, y);
     // Estimate a pinhole camera with square pixels and a centered principal
     // point. A nearly frontal view cannot determine focal length from corners.
@@ -58,11 +57,17 @@
     const translation = scaled(t).map(x => x * scale);
     const cameraOrigin = axes.map(axis => -dot(translation,axis));
     const relative = (x,y,z) => axes.map(axis => dot([x,y,z],axis));
+    const depthFraction = z => Math.abs(cameraOrigin[2]) > 20 ? z / cameraOrigin[2] : 0;
+    function project(x,y,z=0) {
+      const fraction=depthFraction(z);
+      if (Math.abs(1-fraction)<1e-6) return transform(h,x,y);
+      return transform(h,(x-cameraOrigin[0]*fraction)/(1-fraction),(y-cameraOrigin[1]*fraction)/(1-fraction));
+    }
     function lift(x,y,z) {
       const plane = unproject(x,y);
       // Intersect the image ray with a plane parallel to the face at a
       // model-supplied depth. This does not estimate depth from the pixels.
-      const fraction = Math.abs(cameraOrigin[2]) > 20 ? z / cameraOrigin[2] : 0;
+      const fraction = depthFraction(z);
       return [plane.x + (cameraOrigin[0]-plane.x)*fraction, plane.y + (cameraOrigin[1]-plane.y)*fraction, z];
     }
     return { project, unproject, lift, relative, focalKnown };

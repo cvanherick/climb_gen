@@ -4,6 +4,7 @@ const Calibration = require('../analysis/calibration');
 const Video = require('../analysis/video_player');
 const Model = require('../analysis/analysis_model');
 const Reconstruction = require('../analysis/reconstruction');
+const Physics = require('../pose_physics');
 const { prepareReview } = require('../scripts/import_tb2_reviews.cjs');
 const Feedback = require('../analysis/feedback_engine');
 const IK = require('../ik');
@@ -23,6 +24,9 @@ test('four board corners define a reversible projective calibration',()=>{
   close(board.x,13);close(board.y,93);
   assert.deepEqual(calibration.lift(image.x,image.y,0),[board.x,board.y,0]);
   assert.ok(calibration.lift(image.x,image.y,18).every(Number.isFinite));
+  const raised=calibration.project(13,93,18);
+  const [x,y]=calibration.lift(raised.x,raised.y,18);
+  close(x,13); close(y,93);
   assert.throws(()=>Calibration.calibrate([square[0],square[2],square[1],square[3]]),/clockwise/);
 });
 
@@ -112,24 +116,35 @@ test('a fitted body retains confirmed contacts and uses the supplied height',()=
 });
 
 test('static forces balance gravity, retain bounded loads, and suppress unreliable frames',()=>{
-  const points={leftHand:{x:-12,y:55},rightHand:{x:12,y:55},leftFoot:{x:-12,y:25},rightFoot:{x:12,y:25}};
-  const center={x:0,y:45,z:17.5,confidence:.98};
-  const pose={points,depth:Object.fromEntries(Object.keys(points).map(key=>[key,1])),
-    diagnostics:{centerOfMass:center},quality:.88,boneError:.1,contactLimbIds:Object.keys(points)};
-  const contacts=pose.contactLimbIds.map((limb,i)=>({limb,id:String(i),confidence:.9}));
+  const profile={pull:{x:0,y:-1},toleranceDeg:65,gripType:'jug',strength:.9,kind:'hand',verified:true};
+  const holds=new Map([['lh',{x:-12,y:90,z:1,profile}],['rh',{x:12,y:90,z:1,profile}],['lf',{x:-10,y:30,z:1}],['rf',{x:10,y:30,z:1}]]);
+  const stance={leftHand:'lh',rightHand:'rh',leftFoot:'lf',rightFoot:'rf'};
+  const fitted=Physics.poseFor([0,56,25,-.35,0,0,0,0,0,0,0,0,.44,.44],stance,holds);
+  const center={...IK.spatialCenterOfMass(fitted.points,fitted.depth),confidence:.98};
+  const pose={...fitted,diagnostics:{centerOfMass:center},quality:.88,boneError:.1,contactLimbIds:Object.keys(stance)};
+  const contacts=Object.entries(stance).map(([limb,id])=>({limb,id,start:0,end:1,confidence:.9}));
   const motion={center,speed:.01,acceleration:{x:0,y:0}};
-  const estimate=Reconstruction.estimate(pose,contacts,new Map(),motion);
+  const estimate=Reconstruction.estimate(pose,contacts,holds,motion);
   assert.equal(estimate.status,'Estimated static balance');
   close(Board.toWorld(Object.values(estimate.balance.gravity))[1],-1);
   assert.ok(estimate.balance.forceResidual<.065);
   assert.ok(estimate.balance.torqueResidual<1);
   for(const c of estimate.balance.contacts) assert.ok(Math.hypot(...Object.values(c.force))<1.8);
-  const next=IK.supportForces(pose,40,estimate.balance.contacts);
-  assert.ok(next.forceResidual<.065);
-  assert.equal(Reconstruction.estimate(pose,contacts,new Map(),{...motion,speed:.25}).balance,undefined);
-  assert.equal(Reconstruction.estimate(pose,[contacts[0]],new Map(),motion).balance,undefined);
+  assert.ok(estimate.balance.contacts.filter(c=>c.limb.endsWith('Hand')).every(c=>c.force.y>0));
+  assert.equal(Reconstruction.estimate(pose,contacts,holds,{...motion,speed:.25}).balance,undefined);
+  assert.equal(Reconstruction.estimate(pose,contacts,holds,null).balance,undefined);
+  assert.equal(Reconstruction.estimate(pose,contacts,holds,motion,null,.02).status,'Contact transition');
+  assert.equal(Reconstruction.estimate(pose,[contacts[0]],holds,motion).balance,undefined);
   const misplaced={...pose,diagnostics:{centerOfMass:{...center,x:140}}};
-  assert.equal(Reconstruction.estimate(misplaced,contacts,new Map(),motion).balance,undefined);
+  assert.equal(Reconstruction.estimate(misplaced,contacts,holds,motion).balance,undefined);
+  const samples=[.1,.2,.3,.4].map(t=>({t,key:'stance',pose,forces:estimate}));
+  const report=Reconstruction.summarize(samples,contacts,holds);
+  assert.equal(report.rows.length,4);
+  assert.equal(report.supported,4);
+  assert.ok(report.hand.limb.endsWith('Hand') && report.hand.low<report.hand.load && report.hand.load<report.hand.high);
+  assert.ok(report.hand.sustained>=.29);
+  assert.match(report.hand.direction,/Down/);
+  assert.deepEqual(Reconstruction.summarize([samples[0],samples[1],{...samples[3],key:'new stance'}],contacts,holds).rows,[]);
 });
 
 test('rule-based review reports a timestamped probable hand regrip',()=>{

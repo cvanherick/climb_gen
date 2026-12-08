@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./styles.css?v=43b0e052af7b" />
+    <link rel="stylesheet" href="./styles.css?v=b2572cb2dff4" />
   </head>
   <body>
     <div class="app-shell">
@@ -132,21 +132,19 @@
           <ol id="analysis-workflow" class="analysis-workflow" aria-label="Analysis progress">
             <li data-phase="video" aria-current="step">Choose video</li>
             <li data-phase="align">Align board</li>
-            <li data-phase="track">Track movement</li>
-            <li data-phase="review">Review moves</li>
+            <li data-phase="track">Analyze clip</li>
+            <li data-phase="review">Review results</li>
           </ol>
-          <form id="analysis-form" class="analysis-controls analysis-setup">
+          <div class="analysis-controls analysis-setup">
             <span class="analysis-board-label">TB2 Mirror · 40°</span>
             <label>Climbing video <input id="analysis-file" type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" /></label>
-            <label>Height (cm) <input id="analysis-height" type="number" min="100" max="240" value="175" required /></label>
-            <label>Weight (kg, optional) <input id="analysis-weight" type="number" min="20" max="300" step=".1" /></label>
-            <button id="analysis-run" class="generate-button" type="submit" disabled>Analyze climb</button>
-            <button id="analysis-cancel" class="view-button" type="button" hidden>Cancel</button>
-          </form>
-          <p class="analysis-hint">Your video stays in this browser. To resume, open the original clip and then load its saved review.</p>
-          <label class="analysis-restore">Load saved review <input id="analysis-import" type="file" accept=".json,application/json" disabled /></label>
-          <progress id="analysis-progress" max="1" value="0" aria-label="Pose tracking progress" hidden></progress>
-          <p id="analysis-status" role="status">Choose a video recorded from a fixed camera.</p>
+            <label id="analysis-restore" class="analysis-restore" hidden>Load saved review <input id="analysis-import" type="file" accept=".json,application/json" disabled /></label>
+            <p class="analysis-hint">Use a fixed camera with the full board and climber visible. Your video stays in this browser.</p>
+          </div>
+          <div id="analysis-upload-feedback">
+            <progress id="analysis-progress" max="1" value="0" aria-label="Pose tracking progress" hidden></progress>
+            <p id="analysis-status" role="status">Choose a video recorded from a fixed camera.</p>
+          </div>
           <div id="analysis-workspace" hidden>
             <div class="analysis-grid">
               <section class="analysis-card analysis-video-card">
@@ -165,7 +163,7 @@
                 </div>
                 <p id="analysis-calibration-status" class="analysis-hint" role="status">Mark the corners of the full board face to identify contacts.</p>
               </section>
-              <section class="analysis-card analysis-spatial-card">
+              <section class="analysis-card analysis-spatial-card" id="analysis-spatial" hidden>
                 <h2>Board and estimated body</h2>
                 <canvas id="analysis-board" tabindex="0" aria-label="3D board and estimated climber"></canvas>
                 <canvas id="analysis-board-flat" aria-label="Board plane and active contacts" hidden></canvas>
@@ -197,7 +195,7 @@
               </div>
               <div id="analysis-markers" class="analysis-markers" aria-label="Contact and coaching timeline"></div>
               <canvas id="analysis-force-trace" width="900" height="55" aria-label="Estimated force from 0 to 1.8 body weights, by contact and time" title="Estimated BW over time. Cyan and blue are hands. Pink and purple are feet. Gaps are unavailable estimates." hidden></canvas>
-              <details class="analysis-overlays"><summary>Overlay settings</summary>
+              <details id="analysis-overlay-settings" class="analysis-overlays" hidden><summary>Overlay settings</summary>
               <div class="analysis-actions">
                 <label><input id="analysis-show-pose" type="checkbox" checked /> Skeleton</label>
                 <label><input id="analysis-show-com" type="checkbox" checked /> COM</label>
@@ -209,7 +207,30 @@
               </div>
               </details>
             </section>
-            <section class="analysis-card analysis-review" id="analysis-move-review" aria-labelledby="analysis-move-heading">
+            <form id="analysis-form" class="analysis-controls analysis-setup" hidden>
+              <label>Height (cm) <input id="analysis-height" type="number" min="100" max="240" value="175" required /></label>
+              <label>Weight (kg, optional) <input id="analysis-weight" type="number" min="20" max="300" step=".1" aria-describedby="analysis-weight-help" /></label>
+              <button id="analysis-run" class="generate-button" type="submit" disabled>Analyze climb</button>
+              <button id="analysis-cancel" class="view-button" type="button" hidden>Cancel</button>
+              <p class="analysis-hint" id="analysis-weight-help">Confirm your height for the 3D fit. Add weight to see forces in newtons as well as a percentage of body weight (BW).</p>
+              <div id="analysis-run-feedback"></div>
+            </form>
+            <section class="analysis-card analysis-demands" id="analysis-demands" aria-labelledby="analysis-demand-heading" hidden>
+              <div class="analysis-demand-heading">
+                <h2 id="analysis-demand-heading" tabindex="-1">Hold loads and strength demand</h2>
+                <p id="analysis-demand-coverage" class="analysis-hint"></p>
+              </div>
+              <div id="analysis-strength" class="analysis-strength" hidden>
+                <div><h3>Hardest observed steady hand load</h3><strong id="analysis-strength-load"></strong><p id="analysis-strength-context"></p></div>
+                <button type="button" class="view-button" id="analysis-strength-seek">Review this hold</button>
+              </div>
+              <p id="analysis-demand-empty" class="analysis-hint" hidden></p>
+              <div id="analysis-demand-rows" class="analysis-demand-rows" hidden></div>
+              <details class="analysis-overlays"><summary>What these estimates mean</summary>
+                <p class="analysis-hint">Ranges compare static solutions as body depth and load sharing vary. They describe the recorded stance and grip direction, so use them as a comparison target for that setup. Catch forces, hooks, finger strength and a pass/fail strength standard are outside this estimate.</p>
+              </details>
+            </section>
+            <section class="analysis-card analysis-review" id="analysis-move-review" aria-labelledby="analysis-move-heading" hidden>
               <header class="analysis-review-header">
                 <h2 id="analysis-move-heading">Move review</h2>
                 <p id="analysis-move-state" class="analysis-hint" role="status">Analyze a clip to review individual moves.</p>
@@ -223,6 +244,7 @@
                   <div class="analysis-move-caption"><h3 id="analysis-move-title"></h3><small id="analysis-move-confidence"></small></div>
                   <p id="analysis-move-support"></p>
                   <p id="analysis-move-tip" class="analysis-hint"></p>
+                  <p id="analysis-move-load" class="analysis-move-load" hidden></p>
                   <div class="analysis-actions">
                     <button id="analysis-move-loop" class="view-button" type="button" aria-pressed="false">Loop move</button>
                     <button id="analysis-move-edit" class="view-button" type="button">Edit landing</button>
@@ -234,7 +256,7 @@
                 </div>
               </div>
             </section>
-            <div class="analysis-grid">
+            <div class="analysis-grid" id="analysis-review-tools-grid" hidden>
               <details class="analysis-card analysis-inspector" id="analysis-frame-details">
                 <summary>Frame details and contact corrections</summary>
                 <p id="analysis-movement">No pose analysis yet.</p>
@@ -274,16 +296,16 @@
       </main>
     </div>
     <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-vectors.js?v=406372583389"></script><script src="./data/tb2-hold-geometry.js?v=363739a5346e"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-route-evaluator.js?v=7f83a2e0d51f"></script><script src="./data/tb2-transformer-pool.js?v=770bec8bfbff"></script>
-    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=68f1a65555cb"></script><script src="./ik.js?v=8a6012f04bfb"></script><script src="./pose_physics.js?v=14903d399b13"></script><script src="./animation.js?v=a367dedf0687"></script><script src="./board_3d.js?v=3f584bc1af18"></script><script src="./planner.js?v=2fde5f4119bd"></script>
+    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=68f1a65555cb"></script><script src="./ik.js?v=7f7b7d75531b"></script><script src="./pose_physics.js?v=14903d399b13"></script><script src="./animation.js?v=a367dedf0687"></script><script src="./board_3d.js?v=3f584bc1af18"></script><script src="./planner.js?v=2fde5f4119bd"></script>
     <script src="./analysis/video_player.js?v=c27b3d8016c0"></script>
-    <script src="./analysis/calibration.js?v=87257e00af90"></script>
-    <script src="./analysis/analysis_model.js?v=58cb832e38be"></script>
+    <script src="./analysis/calibration.js?v=5a8b4fafbe0c"></script>
+    <script src="./analysis/analysis_model.js?v=2174cc217969"></script>
     <script src="./analysis/session.js?v=4d468f57fdcb"></script>
-    <script src="./analysis/reconstruction.js?v=408b0125acd4"></script>
+    <script src="./analysis/reconstruction.js?v=20be4c35aee3"></script>
     <script src="./analysis/feedback_engine.js?v=25bf80efe59a"></script>
     <script src="./analysis/move_review.js?v=dfb0f5a4de21"></script>
     <script src="./analysis/pose_tracker.js?v=2b65e037d6ef"></script>
-    <script src="./analysis/analysis_ui.js?v=daea31631205"></script>
+    <script src="./analysis/analysis_ui.js?v=e5d701d061bc"></script>
     <script src="./app.js?v=b95201093ee6"></script>
   </body>
 </html>

@@ -143,7 +143,8 @@
     const candidates=[...holds].map(([id,h])=>{
       const outline=geometry.holds?.[id]?.outline;
       const radius=outline ? Math.max(...outline.map(([x,y])=>Math.hypot(x,y))) : 2;
-      return {id:String(id),x:h.x,y:h.y,radius};
+      const projected=calibration.project(h.x,h.y,h.z??0);
+      return {id:String(id),...calibration.unproject(projected.x,projected.y),radius};
     });
     const intervals=[];
     for (const limb of limbs) {
@@ -161,17 +162,20 @@
         const p=usable ? calibration.unproject(point.x,point.y) : null;
         const velocity=p && previous && t-previous.t<=.22 ? Math.hypot(p.x-previous.x,p.y-previous.y)/(t-previous.t) : 0;
         previous=p ? {...p,t} : null;
-        let best=null,bestScore=Infinity;
+        let best=null,bestScore=Infinity,runnerUp=Infinity;
         if (p && velocity<34) for (const candidate of candidates) {
           const distance=Math.hypot(p.x-candidate.x,p.y-candidate.y)/(2+candidate.radius);
-          if (distance<=1 && distance<bestScore) { best=candidate; bestScore=distance; }
+          if (distance<bestScore) { best=candidate; runnerUp=bestScore; bestScore=distance; }
+          else runnerUp=Math.min(runnerUp,distance);
         }
+        if (bestScore>1) best=null;
+        const ambiguity=best ? .20*(1-clamp((runnerUp-bestScore)/.30,0,1)) : 0;
         if (active && p && velocity<44) {
           const distance=Math.hypot(p.x-active.hold.x,p.y-active.hold.y)/(2+active.hold.radius);
           // Keep the current hold through small bounces, but require a
           // clearer match before a nearby hold can displace it.
           if (distance<1.12 && (!best || best.id===active.id || bestScore+.27>=distance)) {
-            active.end=t; active.sum+=confidence(point)*(1-.48*distance); active.count++;
+            active.end=t; active.sum+=confidence(point)*(1-.48*distance-ambiguity); active.count++;
             pending=null;
             continue;
           }
@@ -179,7 +183,7 @@
         if (active && t-active.end>.16) close();
         if (!best) { pending=null; continue; }
         if (!pending || pending.id!==best.id || t-pending.end>.17) pending={id:best.id,hold:best,start:t,end:t,sum:0,count:0};
-        pending.end=t; pending.sum+=confidence(point)*(1-.48*bestScore); pending.count++;
+        pending.end=t; pending.sum+=confidence(point)*(1-.48*bestScore-ambiguity); pending.count++;
         if (t-pending.start>=.145 && pending.count>=3) {
           if (active) close();
           active=pending; pending=null;

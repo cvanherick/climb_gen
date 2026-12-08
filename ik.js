@@ -1097,7 +1097,7 @@
     const P = key => pose.points[key] ? [pose.points[key].x, pose.points[key].y, pose.depth[key] ?? 0] : null;
     const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
-    const com = spatialCenterOfMass(pose.points, pose.depth);
+    const com = options.centerOfMass ?? spatialCenterOfMass(pose.points, pose.depth);
     const center = [com.x, com.y, com.z];
     const unloaded = new Set([options.unloaded, pose.motion?.airborne ? pose.motion.movingLimb : null, ...(pose.freeLimbs || [])].filter(Boolean));
     const m = SEGMENT_MASSES;
@@ -1216,6 +1216,7 @@
         }
         cap = (profile?.kind === 'foot' ? 0.3 : 0.6 + 0.9 * strength) * leverage;
       }
+      if (options.loadPreference?.limb === limb) weight *= options.loadPreference.weight;
       // A hand or toe also resists a little twisting (finger/wrist and toe
       // friction moments), which keeps matched two-point stances from being
       // knife-edges. Costed as (moment / capacity)²; capacity in BW·in.
