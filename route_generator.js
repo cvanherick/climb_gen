@@ -20,12 +20,22 @@
     return () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) / 4294967296; };
   }
   const clamp01 = (value) => Math.min(1, Math.max(0, value));
+  // Dyno routes: one compact setup into a single long gap (both styles), and
+  // for the true dyno a hand gap up to this long (inches); the planner's
+  // dynamic screen decides whether the throw is possible.
+  const compactStyle = (style) => style === 'dynamic' || style === 'dyno';
+  const DYNO_GAP = 56;
+  // Betas per candidate whose throws are verified (each takes ~0.5 s).
+  const DYNO_VERIFICATIONS = 3;
+  const assessOptions = (style) => (style === 'dyno' ? { maxReach: DYNO_GAP, maxHoldGap: DYNO_GAP } : {});
   const styles = {
     any: { label: 'Any style', description: 'Try a different movement theme each time.' },
     static: { label: 'Static', description: 'Shorter reaches from stable, supported positions.' },
     match: { label: 'Hand match', description: 'Bring both hands onto a roomy hold mid-climb, then release one to continue.',
       intent: 'hand match', seedStyles: ['static', 'any'] },
     dynamic: { label: 'Dyno-like', description: 'A compact setup into one long reach and a positive catch.' },
+    dyno: { label: 'Dyno (experimental)', description: 'A committing throw: the body leaves the launch stance, one or both feet cut loose and the other hand holds on. The gap may be beyond static reach.',
+      seedStyles: ['dynamic'] },
     traverse: { label: 'Traverse', description: 'Link sideways moves before climbing to the finish.', intent: 'rising traverse' },
     compression: { label: 'Compression', description: 'Bring the hands into opposition and support the squeeze with your feet.', intent: 'compression' },
     footwork: { label: 'Technical footwork', description: 'Place and load a higher foot before reaching.', intent: 'foot-led reach' },
@@ -162,7 +172,7 @@
     for (const step of steps) if (step.limb?.endsWith('Foot')) footIds.add(String(step.id));
     const feet = holds.filter(([, role]) => role === roles.foot);
     const footUse = feet.length ? feet.filter(([id]) => footIds.has(String(id))).length / feet.length : 0;
-    const limit = .52 + Number(grade.slice(1)) * .025 + (style === 'dynamic' ? .07 : 0);
+    const limit = .52 + Number(grade.slice(1)) * .025 + (compactStyle(style) ? .07 : 0);
     const overload = clamp01((peak - limit) / .22);
     const score = advances.length ? .58 * arc + .48 * finish + .34 * economy + .48 * control + .22 * footUse - .75 * overload : 0;
     return { score, arc, finish, economy, control, footUse, overload, cruxId: crux?.id, footIds };
@@ -277,7 +287,7 @@
     if (!hasProgressingHandSequence(starts, hands, finishes[0], options.maxReach ?? (extended ? 42 : 36), allowedSkips)) return { ok: false, reason: 'no upward hand sequence' };
     return { ok: true, features: { finishProgress: finishY - startY, verticalSpan, lowMiddleCount, isolatedDistance } };
   }
-  function compactDynoHolds(holds, placements) {
+  function compactDynoHolds(holds, placements, options = {}) {
     const starts = holds.filter(([, role]) => role === roles.start);
     const middleHands = holds.filter(([, role]) => role === roles.hand);
     const finishes = holds.filter(([, role]) => role === roles.finish);
@@ -295,7 +305,7 @@
       .slice(0, 2).map((item) => item.hold);
     const evaluateSubset = (subset) => {
       const candidate = [...starts, ...subset, ...finishes, ...compactFeet];
-      if (!assess(candidate, placements).ok) return null;
+      if (!assess(candidate, placements, options).ok) return null;
       const points = subset.map(([id]) => placements.get(String(id))).filter(Boolean);
       let spread = 0;
       for (let i = 0; i < points.length; i++) for (let j = i + 1; j < points.length; j++) {
@@ -446,23 +456,27 @@
       const origin = split ? { x: (first.x + split.x) / 2, y: (first.y + split.y) / 2 } : first;
       const hands = [first, split ?? first];
       const width = (style === 'traverse' || style === 'power' ? .96 : .78) + rng() * .44;
-      const rise = Math.min((140 - origin.y) / pattern.beats.at(-1)[1], .85 + rng() * .33);
+      // A dyno stretches the gap into the crux and lifts the beats after it.
+      const beats = style === 'dyno' ? pattern.beats.map(([dx, dy], i) => (i >= pattern.crux
+        ? [dx, dy + .6 * (pattern.beats[pattern.crux][1] - pattern.beats[pattern.crux - 1][1])] : [dx, dy])) : pattern.beats;
+      const rise = Math.min((140 - origin.y) / beats.at(-1)[1], .85 + rng() * .33);
       const sway = (rng() - .5) * 16;
       const finishIndex = pattern.beats.length - 1;
-      const indexes = style === 'dynamic' ? [0, 1, 2, finishIndex] : [...pattern.beats.keys()];
+      const indexes = compactStyle(style) ? [0, 1, 2, finishIndex] : [...pattern.beats.keys()];
       const line = new Map();
       const stepReach = Math.min(36, 31 + tier * .8);
       let lastHand = 1;
       for (const index of indexes) {
-        const [dx, dy] = pattern.beats[index];
+        const [dx, dy] = beats[index];
+        const reach = style === 'dyno' && index === pattern.crux ? DYNO_GAP : stepReach;
         const role = index === finishIndex ? roles.finish : roles.hand;
         const target = { x: origin.x + dx * width * side + sway * dy / 72, y: origin.y + dy * rise };
         const point = choose(role, target, 21, p => {
           if (role === roles.finish && p.y < origin.y + 50) return false;
           if (role === roles.hand && p.y < origin.y + 6) return false;
-          return hands.some(hand => distance(p, hand) <= stepReach);
+          return hands.some(hand => distance(p, hand) <= reach);
         }, p => {
-          if (style === 'dynamic' && index === pattern.crux && Number.isInteger(p.difficulty?.handTier)) {
+          if (compactStyle(style) && index === pattern.crux && Number.isInteger(p.difficulty?.handTier)) {
             return 1 + (3 - p.difficulty.handTier) * .35;
           }
           if (phrase === 'compression' && (index === pattern.crux - 1 || index === pattern.crux)) {
@@ -486,8 +500,8 @@
         const approach = root.ClimbGenHoldSpectrum?.footDifficulty(p, { x: setup.x, y: setup.y - 10 });
         return approach?.known ? Math.max(.6, 1.6 - Math.abs(approach.tier - tier / 4) * .35) : 1;
       });
-      if (style === 'dynamic' && !high) return null;
-      const second = style !== 'dynamic' ? choose(roles.foot, { x: origin.x + 10 * side, y: low.y + 1 }, 18,
+      if (compactStyle(style) && !high) return null;
+      const second = !compactStyle(style) ? choose(roles.foot, { x: origin.x + 10 * side, y: low.y + 1 }, 18,
         p => p.y <= Math.max(12, origin.y - 5)) : null;
       const exitToes = (style === 'footwork' || style === 'sustained' || (style === 'static' && rng() < .6))
         ? choose(roles.foot, { x: crux.x, y: crux.y - 26 }, 18,
@@ -507,6 +521,13 @@
         return Number.isFinite(step.movementDistance);
       });
       if (!reaches.length) return 0;
+      if (style === 'dyno') {
+        // A real throw (a planned dynamic move), long, and within the
+        // modelled strength with some margin.
+        const throws = reaches.filter(step => step.dynamic && step.dynamic.verified !== false);
+        return Math.max(0, ...throws.map(step => .5 + .3 * clamp01((step.movementDistance - 30) / 24)
+          + .2 * clamp01(1 - Math.abs(step.dynamic.screen.demand - .7) / .7)));
+      }
       const lengths = reaches.map(step => step.movementDistance).sort((a, b) => b - a);
       if (style === 'dynamic') {
         const crux = reaches.findIndex(step => step.movementDistance === lengths[0]);
@@ -524,11 +545,11 @@
     }
     function choosePhrase(style, rng, named = false) {
       if (styles[style]?.intent) return styles[style].intent;
-      const choices = style === 'dynamic' ? phrases.slice(0, 3) : phrases;
+      const choices = compactStyle(style) ? phrases.slice(0, 3) : phrases;
       const recent = (named ? [] : recentRoutes.slice(-2)).map(route => route.intent);
       const fresh = choices.filter(phrase => !recent.includes(phrase));
       return weightedPick(fresh, phrase => {
-        if (style === 'dynamic' && phrase === 'setup and reach') return 2;
+        if (compactStyle(style) && phrase === 'setup and reach') return 2;
         if (style === 'static' && ['compression', 'foot-led reach'].includes(phrase)) return 2;
         return 1;
       }, rng);
@@ -562,7 +583,7 @@
       const rankedSignatures = new Set();
       function rank(holds, source, changed, line) {
         const key = handSignature(holds, mirror);
-        if (rankedSignatures.has(key) || !novel(holds, key, true, named) || !assess(holds, placements).ok) return;
+        if (rankedSignatures.has(key) || !novel(holds, key, true, named) || !assess(holds, placements, assessOptions(style)).ok) return;
         rankedSignatures.add(key);
         const evaluation = evaluator?.score(holds, placements, chosenGrade) || null;
         const repeat = recentOverlap(holds, named);
@@ -634,7 +655,7 @@
           changed++;
         }
         if (!changed) continue;
-        const generatedHolds = style === 'dynamic' ? compactDynoHolds(holds, placements) : holds;
+        const generatedHolds = compactStyle(style) ? compactDynoHolds(holds, placements, assessOptions(style)) : holds;
         if (!generatedHolds) continue;
         rank(generatedHolds, { ...conditions, templateId: template.id, templateKind: template.templateKind || 'community',
           quality: Number(template.quality || 0) }, changed);
@@ -683,7 +704,7 @@
       const fromTransformer = seeds.map(holds => ({ holds, model: 'transformer', ordered: true }));
       const fromDiffusion = (data.generated || []).filter(row =>
         row.generator === 'grade-conditional-ddpm' && row.source?.grade === grade).flatMap(row => {
-        const holds = style === 'dynamic' ? compactDynoHolds(row.holds, placements) : row.holds;
+        const holds = compactStyle(style) ? compactDynoHolds(row.holds, placements, assessOptions(style)) : row.holds;
         return holds ? [{ holds, model: 'diffusion' }] : [];
       });
       if (learnedPool.policy === 'diffusion') return fromDiffusion;
@@ -718,8 +739,8 @@
         if (holds.some(pair => !Array.isArray(pair) || pair.length !== 2
           || !placements.has(String(pair[0])) || !Object.values(roles).includes(pair[1]))
           || new Set(holds.map(([id]) => String(id))).size !== holds.length
-          || !assess(holds, placements, { variableLength: record.model === 'transformer' }).ok) continue;
-        if (style === 'dynamic' && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
+          || !assess(holds, placements, { variableLength: record.model === 'transformer', ...assessOptions(style) }).ok) continue;
+        if (compactStyle(style) && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
         if (style === 'match' && !matchFit(middleHolds(holds).map(id => placements.get(String(id))))) continue;
         const key = handSignature(holds, mirror);
         if (modelSignatures.has(key) || !novel(holds, key, false, named)) continue;
@@ -774,6 +795,20 @@
             + .45 * Number(crux) + .88 * setting.score - .65 * (motion?.cost ?? 0) - .28 * omissions.size;
           return { plan, actualFit, motion, fit, crux, setting, score, borrowed };
         }).filter(entry => !entry.borrowed).sort((a, b) => b.score - a.score);
+        // A dyno's throws are screened by the planner; verify the leading
+        // betas' throws with the full trajectory model, re-rank them, and
+        // choose only among verified betas.
+        if (style === 'dyno' && config.verifyPlan) {
+          const verified = ranked.splice(0, DYNO_VERIFICATIONS);
+          for (const entry of verified) {
+            const verdicts = await config.verifyPlan(entry.plan);
+            for (const { index, ok } of verdicts || []) entry.plan.steps[index].dynamic.verified = ok;
+            const fit = styleFit(entry.plan, style, entry.actualFit);
+            entry.score += 1.55 * (fit - entry.fit);
+            entry.fit = fit;
+          }
+          ranked.splice(0, ranked.length, ...verified.sort((a, b) => b.score - a.score));
+        }
         const selected = ranked[0];
         if (!selected) return null;
         return { ...candidate, betaPlan: betaPlan.alternatives ? { ...selected.plan, alternatives: ranked.map(p => p.plan) } : betaPlan,

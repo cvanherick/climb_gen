@@ -2,14 +2,22 @@
    never substitutes the candidate's precomputed hand plan. */
 (function attach(root, factory) {
   const ik = root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null);
-  const api = factory(ik);
+  const dynamics = root.ClimbGenDynamics || (typeof require === 'function' ? require('./dynamics') : null);
+  const api = factory(ik, dynamics);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.ClimbGenPlanner = api;
-})(typeof globalThis === 'object' ? globalThis : this, (IK) => {
+})(typeof globalThis === 'object' ? globalThis : this, (IK, Dynamics) => {
   const LIMBS = ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'];
   const oppositeLimb = { leftHand: 'rightHand', rightHand: 'leftHand', leftFoot: 'rightFoot', rightFoot: 'leftFoot' };
   const labels = { leftHand: 'L hand', rightHand: 'R hand', leftFoot: 'L foot', rightFoot: 'R foot' };
   const idOf = (p) => String(p.id);
+  // The planner works in the board plane; the dynamic screen needs a CoM
+  // depth. A climber on a 40° board with the feet on hangs about this far
+  // out (inches).
+  const LAUNCH_COM_DEPTH = 14;
+  // A dyno's CoM must travel at least this far (inches) beyond the launch
+  // stance's reach.
+  const MIN_FLIGHT = 2;
   function* search(problem, placements, options = {}) {
     const startedAt = Date.now();
     const maxExpanded = options.maxExpanded ?? 500;
@@ -18,6 +26,10 @@
     const allowFlags = options.allowFlags ?? true;
     const style = options.style;
     const requireMatch = style === 'match';
+    // Dyno: hand moves may also be dynamic (dynamics.js): the moving hand,
+    // and optionally one or both feet, leave the wall while the other hand
+    // stays on. The catch need not be reachable from the launch stance.
+    const dyno = style === 'dyno' && Boolean(Dynamics);
     const staticStyle = style === 'static' || style === 'footwork' || style === 'sustained' || requireMatch;
     const intent = options.movementIntent;
     const weights = {
@@ -27,6 +39,9 @@
       crossThrough: style === 'dynamic' || style === 'cross' ? 0.08 : staticStyle ? 0.48 : 0.28,
       highFoot: style === 'dynamic' || style === 'footwork' ? 0.06 : staticStyle ? 0.28 : 0.16,
       flagged: 0.9,
+      // Dynamic moves: cost per unit of modelled demand (drive or catch
+      // force over capacity), per foot cut loose, and the style's bonus.
+      dynamicDemand: 0.6, feetCut: 0.25, dynamicBonus: 0.55,
       ...(options.weights || {}),
     };
     const lookup = (id) => placements instanceof Map ? placements.get(String(id)) || placements.get(id) : placements[String(id)];
@@ -88,7 +103,9 @@
       const targets = nextTargets(s);
       const nearest = Math.min(...targets.map(h => Math.min(...hands.map(p => distance(p, h.position)))));
       const planted = ['leftFoot', 'rightFoot'].map((f) => s.contacts[f]).filter((id) => id != null).map(lookup);
-      const feetY = planted.reduce((sum, p) => sum + p.y, 0) / planted.length;
+      // With the feet cut loose they hang about a body length below the hands.
+      const feetY = planted.length ? planted.reduce((sum, p) => sum + p.y, 0) / planted.length
+        : Math.min(...hands.map((p) => p.y)) - 45;
       const missingHands = missingMiddle(s)
         + Number(!finishIds.has(s.contacts.leftHand)) + Number(!finishIds.has(s.contacts.rightHand));
       const matchDistance = requireMatch && !s.matched
@@ -110,6 +127,75 @@
       leg * 2 + body.hipWidth + 1,
     ];
     const contactPoses = new Map();
+    // A contact configuration recurs along many paths. Reuse a feasible pose
+    // only for nearby incoming hips with the same bend branches.
+    const poseFor = (contacts, current) => {
+      const poseKey = LIMBS.map(l => contacts[l]).join(',');
+      let pose = contactPoses.get(poseKey);
+      if (!pose || distance(pose.torso, current.pose.torso) > 20
+        || LIMBS.some(l => pose.bendDirections[l] !== current.pose.bendDirections[l])) {
+        pose = IK.solve(contacts, placements, current.pose.torso, { overhangDeg, iterations: 4, previousPose: current.pose, useGripPatches: requireMatch });
+        if (feasible(pose)) contactPoses.set(poseKey, pose);
+      }
+      return pose;
+    };
+    const pointOf = (p) => [p.x, p.y, p.z || 0];
+    // A hand's strength cap on a hold, with the arm's leverage from a
+    // shoulder at the planner's typical depth.
+    const handCap = (p, shoulder) => IK.gripCap(p.profile, IK.gripLeverage(IK.holdCone(p.profile),
+      { x: p.x, y: p.y, z: p.z || 1 }, { x: shoulder.x, y: shoulder.y, z: IK.PLANNER_SHOULDER_DEPTH }));
+    const shoulderOf = (pose, limb) => pose.points[limb.replace('Hand', 'Shoulder')];
+    /* Dynamic hand moves from `current` to `target`: the other hand stays
+       on and one or both planted feet cut loose. The catch stance must be
+       reachable, the catch must lie outside what the launch stance reaches
+       (otherwise it is a static reach, planned as one), and the dynamic
+       screen must find a throw within the modelled drive and catch strength. */
+    function dynamicTransitions(current, limb, target, depth, repeatsLimb) {
+      const id = idOf(target), other = oppositeLimb[limb];
+      const planted = ['leftFoot', 'rightFoot'].filter((foot) => current.contacts[foot] != null);
+      const oldPosition = lookup(current.contacts[limb]);
+      const movement = distance(target.position, oldPosition);
+      const pelvis = current.pose.points.pelvis;
+      const launch = { com: [pelvis.x, pelvis.y + Dynamics.COM_ABOVE_PELVIS, LAUNCH_COM_DEPTH],
+        contacts: LIMBS.filter((l) => current.contacts[l] != null).map((l) => {
+          const p = lookup(current.contacts[l]);
+          return { limb: l, point: pointOf(p), cap: l.endsWith('Hand') ? handCap(p, shoulderOf(current.pose, l)) : null };
+        }) };
+      const subsets = planted.length === 2 ? [[planted[0]], [planted[1]], []] : [[]];
+      const out = [];
+      for (const keptFeet of subsets) {
+        const released = planted.filter((foot) => !keptFeet.includes(foot));
+        const contacts = { ...current.contacts, [limb]: id };
+        for (const foot of released) contacts[foot] = null;
+        const pose = poseFor(contacts, current);
+        if (!feasible(pose)) { invalidTransitions++; continue; }
+        const kept = [other, ...keptFeet].map((l) => {
+          const p = lookup(current.contacts[l]);
+          return { limb: l, point: pointOf(p), cap: l.endsWith('Hand') ? handCap(p, shoulderOf(pose, l)) : null };
+        });
+        const screen = Dynamics.screen({ overhangDeg, launch, kept,
+          target: { limb, point: pointOf(target.position), cap: handCap(target.position, shoulderOf(pose, limb)) } });
+        if (!screen.ok || screen.flightDistance < MIN_FLIGHT) { invalidTransitions++; continue; }
+        const diag = pose.diagnostics;
+        const torsoMove = Math.hypot(pose.torso.x - current.pose.torso.x, pose.torso.y - current.pose.torso.y);
+        const bonus = weights.dynamicBonus * Math.min(1, movement / 36);
+        const movementQualityPenalty = weights.dynamicDemand * screen.demand + weights.feetCut * released.length - bonus;
+        const visited = new Set(current.visited);
+        if (target.role !== 5) visited.add(id);
+        out.push({
+          contacts, initialContacts: current.initialContacts, initialPose: current.initialPose, visited, pose, depth: depth + 1,
+          matched: current.matched,
+          // Static support does not apply: the throw and catch are costed
+          // by the dynamic screen instead.
+          g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + (diag.holdDirectionCost || 0) * 0.5 + (diag.handDifficultyCost || 0) * 0.1 + (diag.handGripCost || 0) * 0.15 + repeatsLimb + movementQualityPenalty,
+          path: [...current.path, { limb, label: labels[limb], movementType: keptFeet.length ? 'dyno, one foot on' : 'dyno, feet cut',
+            movementDistance: movement, stepRise: target.position.y - oldPosition.y, releaseSupportDistance: null, dynamicDemand: screen.demand, pullTransition: 0,
+            movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag,
+            dynamic: { kept: [other, ...keptFeet], released: [limb, ...released], screen } }],
+        });
+      }
+      return out;
+    }
     for (const state of initial) state.remaining = heuristic(state);
     let beam = initial, expanded = 0, invalidTransitions = 0, bestPartial = initial[0];
     // Goals reached so far. With alternativeDepthSlack > 0 the search keeps
@@ -142,6 +228,14 @@
       }
       if (depth === maxDepth || expanded >= maxExpanded) break;
       const nextBeam = new Map();
+      const commit = (next) => {
+        const key = keyOf(next), previousCost = seen.get(key);
+        if (previousCost != null && previousCost <= next.g) return;
+        seen.set(key, next.g);
+        next.remaining = heuristic(next);
+        nextBeam.set(key, next);
+        if (next.visited.size > bestPartial.visited.size || (next.visited.size === bestPartial.visited.size && next.g < bestPartial.g)) bestPartial = next;
+      };
       for (const current of beam) {
         if (expanded >= maxExpanded) break;
         expanded++;
@@ -160,6 +254,9 @@
           // the standing foot may not move (that would be a hop). A flag only
           // carries hand moves, until the flagged foot steps back on.
           if (!isHand && current.contacts[limb] != null && current.contacts[otherFoot] == null) continue;
+          // With both feet cut loose (after a dyno) the feet go back on; from
+          // the hang a hand only matches or takes the finish.
+          const feetOff = current.contacts.leftFoot == null && current.contacts.rightFoot == null;
           for (const target of [...(isHand ? handholds : footTargets), ...(mayFlag ? [null] : [])]) {
             const flag = target == null;
             const id = flag ? null : idOf(target);
@@ -175,18 +272,13 @@
             if (occupiedBy.length && !canMatch) continue;
             const middleMatch = isHand && canMatch && target.role === 6;
             if (middleMatch && target.position.gripPatch?.canMatch === false) continue;
+            if (isHand && feetOff && !canMatch && target.role !== 7) continue;
+            const repeatsLimb = current.path.at(-1)?.limb === limb ? weights.repeatLimb : 0;
+            if (dyno && isHand && !canMatch && !feetOff) for (const next of dynamicTransitions(current, limb, target, depth, repeatsLimb)) commit(next);
             const contacts = { ...current.contacts, [limb]: id };
             if (!flag && otherLimbs.some((other, i) => support[i] && distance(target.position, support[i]) >
               maxSpan[Number(!isHand) + Number(other.endsWith('Foot'))])) { invalidTransitions++; continue; }
-            // A contact configuration recurs along many paths. Reuse a feasible
-            // pose only for nearby incoming hips with the same bend branches.
-            const poseKey = LIMBS.map(l => contacts[l]).join(',');
-            let pose = contactPoses.get(poseKey);
-            if (!pose || distance(pose.torso, current.pose.torso) > 20
-              || LIMBS.some(l => pose.bendDirections[l] !== current.pose.bendDirections[l])) {
-              pose = IK.solve(contacts, placements, current.pose.torso, { overhangDeg, iterations: 4, previousPose: current.pose, useGripPatches: requireMatch });
-              if (feasible(pose)) contactPoses.set(poseKey, pose);
-            }
+            const pose = poseFor(contacts, current);
             const diag = pose.diagnostics;
 
             // Filter only grossly unreachable positions; softer elbow and
@@ -229,7 +321,7 @@
             const crossesContact = !flag && opposite && side * (oldPosition.x - opposite.x) >= -2 && side * (targetPosition.x - opposite.x) < -4;
             let movementType;
             if (flag) movementType = 'flag';
-            else if (!isHand && current.contacts[limb] == null) movementType = 'step from flag';
+            else if (!isHand && current.contacts[limb] == null) movementType = feetOff ? 'foot back on' : 'step from flag';
             else if (canMatch) movementType = isHand ? 'hand match' : 'foot match';
             else if (crossesContact) movementType = isHand ? 'cross-through' : 'step through';
             else if (!isHand) movementType = isHighFoot ? 'high foot' : 'foot reposition';
@@ -237,7 +329,6 @@
             else if (current.path.at(-1)?.limb === limb) movementType = 'hand bump';
             else if (pose.torso.y > current.pose.torso.y + 5 && current.path.at(-1)?.limb.endsWith('Foot')) movementType = 'stand and reach';
             else movementType = movement > arm ? 'long reach' : 'reach';
-            const repeatsLimb = current.path.at(-1)?.limb === limb ? weights.repeatLimb : 0;
             // Prefer movement that keeps limbs on their own side and feet low
             // when alternatives reach the same route holds. These are soft
             // style costs: hard constraints still come from IK reach checks.
@@ -279,12 +370,7 @@
                 stepRise: targetPosition.y - oldPosition.y, releaseSupportDistance: releaseDistance, dynamicDemand: handDemand, pullTransition,
                 movementQualityPenalty, id: flag ? null : target.id, role: flag ? null : target.role, contacts, pose, diagnostics: diag }],
             };
-            const key = keyOf(next), previousCost = seen.get(key);
-            if (previousCost != null && previousCost <= next.g) continue;
-            seen.set(key, next.g);
-            next.remaining = heuristic(next);
-            nextBeam.set(key, next);
-            if (next.visited.size > bestPartial.visited.size || (next.visited.size === bestPartial.visited.size && next.g < bestPartial.g)) bestPartial = next;
+            commit(next);
           }
         }
       }

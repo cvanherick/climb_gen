@@ -5,10 +5,11 @@
 (function (root, factory) {
   if (!root.CLIMBGEN_SETTING_DATA && typeof require === 'function') require('./data/tb2-setting-data');
   const api = factory(root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null),
-    root.ClimbGenPosePhysics || (typeof require === 'function' ? require('./pose_physics') : null));
+    root.ClimbGenPosePhysics || (typeof require === 'function' ? require('./pose_physics') : null),
+    root.ClimbGenDynamics || (typeof require === 'function' ? require('./dynamics') : null));
   root.ClimbGenAnimation = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
-})(globalThis, (IK, PosePhysics) => {
+})(globalThis, (IK, PosePhysics, Dynamics) => {
   const clamp = (x) => Math.max(0, Math.min(1, x));
   const ease = (x) => { x = clamp(x); return x * x * x * (10 + x * (-15 + x * 6)); };
   const mix = (a, b, t) => a + (b - a) * t;
@@ -334,6 +335,9 @@
     return out;
   }
   const TRACK = 32, TIMING = 256, BEND_LIMBS = ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'];
+  // A dynamic move plays its drive, flight and catch in real time (seconds),
+  // after a set-up into the load position and before a pause on the holds.
+  const DYNAMIC_SETUP = 0.7, DYNAMIC_SETTLE = 0.6, DYNAMIC_TRACK = 64;
   function createPhysics(plan, placements, { overhangDeg = 40, keyframes = null } = {}) {
     const solved = keyframes || PosePhysics.solvePlanSync(plan, placements, { overhangDeg });
     if (solved.moves.length !== plan.steps.length) throw new Error('Physics keyframes do not match the plan.');
@@ -360,6 +364,18 @@
         states, keyframes: keys, arc: 0, handDetour: 0, dynamic: Boolean(keys.catch.dynamic), flagFrom, flagTo };
       segment.release += segment.highStep * (isHand ? 0 : 0.05);
       segment.times = [0, segment.release, segment.catch, 1];
+      if (keys.dynamic) {
+        // Real-time keys: set-up, load → takeoff → catch → at rest, pause.
+        const { times } = keys.dynamic;
+        const at = [0, DYNAMIC_SETUP, DYNAMIC_SETUP + times.takeoff - times.load, DYNAMIC_SETUP + times.catch - times.load,
+          DYNAMIC_SETUP + times.end - times.load];
+        const length = at[4] + DYNAMIC_SETTLE;
+        segment.thrown = { ...keys.dynamic, setup: DYNAMIC_SETUP, length, released: keys.dynamic.released.filter((limb) => limb !== step.limb) };
+        segment.times = [...at.map((x) => x / length), 1];
+        segment.states = [previous.v, keys.release.v, keys.takeoff.v, keys.catch.v, keys.settled.v, keys.settled.v];
+        segment.release = segment.times[2];
+        segment.catch = segment.times[3];
+      }
       segment.supportFoot = supportFootFor({ step, startTorso: { x: previous.v[0], y: previous.v[1] }, to, contacts: segment.contacts }, placements);
       // Choose a side arc (and a detour for a hand) for the moving limb only.
       const jointKey = step.limb.replace('Hand', 'Elbow').replace('Foot', 'Knee');
@@ -391,16 +407,34 @@
       // interpolate the solved states, let each elbow (and a swinging knee)
       // pick its bend plane, nudge any sample that breaks a hard joint limit
       // back inside, then smooth lightly.
+      const samples = segment.thrown ? DYNAMIC_TRACK : TRACK;
       const raw = [];
-      for (let i = 0; i <= TRACK; i++) {
-        const t = i / TRACK, v = hermite(segment.times, segment.states, t);
+      for (let i = 0; i <= samples; i++) {
+        const t = i / samples, v = hermite(segment.times, segment.states, t);
         const searched = framePose(segment, t, true, v, false).bendOffsets || {};
         BEND_LIMBS.forEach((limb, k) => { if (Number.isFinite(searched[limb])) v[8 + k] = searched[limb]; });
+        // Through a dynamic move the body follows the optimised CoM path.
+        const thrown = segment.thrown && trajectoryAt(segment, t);
+        if (thrown) for (let pass = 0; pass < 2; pass++) {
+          const com = framePose(segment, t, true, v, true).diagnostics.centerOfMass;
+          v[0] += thrown.com[0] - com.x; v[1] += thrown.com[1] - com.y; v[2] += thrown.com[2] - com.z;
+        }
         raw.push(v);
       }
-      const repaired = raw.map((v, i) => PosePhysics.repairState(v, (u) => framePose(segment, i / TRACK, true, u, true)).v);
-      segment.track = repaired.map((v, i) => (i === 0 || i === TRACK) ? v
+      const repaired = raw.map((v, i) => PosePhysics.repairState(v, (u) => framePose(segment, i / samples, true, u, true)).v);
+      // A throw keeps its CoM path unsmoothed.
+      segment.track = repaired.map((v, i) => (i === 0 || i === samples || segment.thrown) ? v
         : v.map((x, c) => (repaired[i - 1][c] + 2 * x + repaired[i + 1][c]) / 4));
+      if (segment.thrown) {
+        // Real time throughout (ms): no joint speed limits on a throw.
+        segment.frameTimes = Array.from({ length: TIMING + 1 }, (_, i) => 1000 * segment.thrown.length * i / TIMING);
+        segment.duration = segment.frameTimes.at(-1);
+        segments.push(segment);
+        total += segment.duration;
+        contacts = { ...step.contacts };
+        previous = keys.settled;
+        continue;
+      }
       // Slow fast joints down: per-interval speed limits, spread to neighbours.
       // Sampled finely, since a repaired track can change quickly in places.
       let priorPose = framePose(segment, 0, true);
@@ -425,8 +459,16 @@
       contacts = { ...step.contacts };
       previous = keys.settled;
     }
+    // The optimised CoM state and contact forces at segment time t, while the
+    // throw is under way (load to rest); null outside it.
+    function trajectoryAt(segment, t) {
+      const { thrown } = segment, seconds = t * thrown.length;
+      if (seconds < thrown.setup || seconds > thrown.setup + thrown.times.end - thrown.times.load) return null;
+      return Dynamics.sample(thrown.trajectory, thrown.times.load + seconds - thrown.setup);
+    }
     function trackAt(segment, t) {
-      const position = clamp(t) * TRACK, i = Math.min(TRACK - 1, Math.floor(position)), f = position - i;
+      const samples = segment.track.length - 1;
+      const position = clamp(t) * samples, i = Math.min(samples - 1, Math.floor(position)), f = position - i;
       const a = segment.track[i], b = segment.track[i + 1];
       return a.map((x, c) => x + (b[c] - x) * f);
     }
@@ -450,6 +492,8 @@
       } else moving = t <= segment.release ? segment.from : segment.to;
       frameMap.set('__moving_contact__', moving);
       const frameContacts = { ...segment.contacts, [segment.step.limb]: '__moving_contact__' };
+      // Feet released by a throw leave their holds at takeoff.
+      if (segment.thrown && t > segment.release) for (const limb of segment.thrown.released) frameContacts[limb] = null;
       const motion = { movingLimb: segment.step.limb, supportFoot: segment.supportFoot, load: 0, drive: 0, airborne,
         grip: 1 - wave(t, segment.release - 0.07, segment.release + 0.12, segment.catch + 0.05),
         gazeTarget: segment.to, attention: wave(t, 0, segment.release, 1) };
@@ -474,6 +518,16 @@
         pose.freeLimbs = [...(pose.freeLimbs || []), segment.step.limb];
       }
       pose.contactIds = t < segment.catch ? segment.contacts : segment.step.contacts;
+      // During a throw, the trajectory's contact forces (a momentum model,
+      // not static balance) for the load display.
+      const thrown = segment.thrown && !jointsOnly && trajectoryAt(segment, t);
+      if (thrown) {
+        const loads = Object.entries(thrown.forces).filter(([limb]) => pose.points[limb]).map(([limb, f]) => ({
+          limb, origin: { x: pose.points[limb].x, y: pose.points[limb].y, z: pose.depth[limb] }, force: { x: f[0], y: f[1], z: f[2] }, magnitude: Math.hypot(...f) }));
+        const [x, y, z] = thrown.com, gravity = Dynamics.gravityVector(segment.thrown.trajectory.overhangDeg);
+        pose.dynamicLoads = { center: { x, y, z }, gravity: { x: gravity[0], y: gravity[1], z: gravity[2] }, contacts: loads,
+          phase: thrown.phase, speed: Math.hypot(...thrown.velocity) };
+      }
       return pose;
     }
     function sample(elapsed = 0) {
@@ -490,8 +544,10 @@
       }
       const t = clamp((low + (localTime - times[low]) / (times[high] - times[low])) / (times.length - 1));
       const pose = framePose(segment, t);
-      const phase = t < segment.release ? 'shift weight' : t < segment.catch
-        ? segment.isHand ? (segment.dynamic ? 'dynamic reach' : 'reach') : 'place foot' : 'settle';
+      const phase = segment.thrown
+        ? (t < segment.times[1] ? 'set up' : t < segment.release ? 'drive' : t < segment.catch ? 'flight' : t < segment.times[4] ? 'catch' : 'settle')
+        : t < segment.release ? 'shift weight' : t < segment.catch
+          ? segment.isHand ? (segment.dynamic ? 'dynamic reach' : 'reach') : 'place foot' : 'settle';
       return { pose, stepIndex: segment.index, done: time >= total, phase, elapsed: time };
     }
     return { sample, duration: total, segments, keyframes: solved };

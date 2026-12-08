@@ -85,11 +85,13 @@
     if(!betaPaused && now-lastLoadReportAt<120)return;
     lastLoadReportAt=now;
     // Physics poses report the solver's single static estimate per contact.
-    const estimate=!balance?null:figure?.physics
-      ?(physicsBalanced(balance)?{rows:balance.contacts.map(c=>({limb:c.limb,percent:100*c.magnitude,min:100*c.magnitude,max:100*c.magnitude})),scenarios:1}:null)
+    const single=(b)=>({rows:b.contacts.map(c=>({limb:c.limb,percent:100*c.magnitude,min:100*c.magnitude,max:100*c.magnitude})),scenarios:1});
+    const estimate=!balance?null:figure?.dynamicLoads?single(balance):figure?.physics
+      ?(physicsBalanced(balance)?single(balance):null)
       :ClimbGenIK.forceRanges(figure,balance);
     const status=$('hold-load-status');
-    status.textContent=estimate ? (figure.motion?.airborne?'Static estimate during limb movement':'Estimated static load') :
+    status.textContent=estimate ? (figure.dynamicLoads?`Dynamic load during the ${figure.dynamicLoads.phase} (momentum model)`
+      :figure.motion?.airborne?'Static estimate during limb movement':'Estimated static load') :
       figure?'No reliable load estimate for this frame.':'Reveal beta to see load estimates.';
     const rows=$('hold-load-rows');
     const activeRows=estimate?.rows??[];
@@ -125,8 +127,9 @@
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
       const show=$('board-3d-forces').checked;
-      const forces=figure?.depth && show ? (figure.physics ? ClimbGenIK.contactEffort(figure) : ClimbGenIK.supportForces(figure)) : null;
-      const usable=forces && (figure.physics ? physicsBalanced(forces) : ClimbGenIK.usableBalance(forces));
+      // A throw shows its trajectory's forces; other frames their balance.
+      const forces=figure?.depth && show ? (figure.dynamicLoads ?? (figure.physics ? ClimbGenIK.contactEffort(figure) : ClimbGenIK.supportForces(figure))) : null;
+      const usable=forces && (figure.dynamicLoads ? true : figure.physics ? physicsBalanced(forces) : ClimbGenIK.usableBalance(forces));
       const display=forces ? {...forces,beta:true,onHold:true,contacts:usable?forces.contacts:[]} : null;
       spatialView.update(route, step?.id, figure, display);
       drawLoadPanel(figure,forces,show);
@@ -268,8 +271,10 @@
         allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: variant.source.cruxHolds,
       }), {
         maxChecks: 7, styleCandidates: 2, refineFeet: true,
-        assessMotion: plan => plan.steps.some(step => step.id == null)
+        // The scripted probe has no flagged or cut-loose feet.
+        assessMotion: plan => plan.steps.some(step => step.id == null || step.dynamic)
           ? null : ClimbGenAnimation.create(plan, anchors, { probe: true }),
+        verifyPlan: legacyBeta ? undefined : plan => ClimbGenPosePhysics.verifyDynamicsAsync(plan, anchors),
         onProgress: (attempt, total) => {
           $('tb2-generation-status').textContent = `Forerunning climb ${attempt} of ${total}…`;
         },
@@ -299,7 +304,9 @@
       : (problem.styleMatched ? style.label : `Closest fit for ${style.label.toLowerCase()}`);
     $('beta-note').textContent = problem.style === 'dynamic'
       ? 'The replay models the reach with planted support. A real dyno can use momentum and release contacts.'
-      : 'Suggested beta for one modeled climber.';
+      : problem.style === 'dyno'
+        ? 'Experimental: each dyno is a momentum model of one modeled climber (drive, flight and catch, with the other hand and any kept foot still on), checked against hold strength and joint torque. The throw plays in real time.'
+        : 'Suggested beta for one modeled climber.';
     $('beta-details').hidden = true;
     $('beta-button').disabled = false;
     $('beta-button').textContent = 'Reveal beta';
@@ -332,8 +339,17 @@
       ? `COMPARING BETAS ${progress.alternative}/${progress.of}`
       : `SOLVING BODY POSES ${Math.min(99, Math.round(100 * progress.done / Math.max(1, progress.total)))}%`;
   }
+  // A dyno's checked numbers, for its sequence row.
+  function dynoSummary(dynamic) {
+    const t = dynamic.trajectory, percent = (x) => `${Math.round(100 * x)}%`;
+    return [`takeoff ${(t.takeoff.speed * 0.0254).toFixed(1)} m/s`, `flight ${t.durations.flight.toFixed(2)} s`,
+      t.catchLoad ? `catch ${percent(t.catchLoad.capacityShare)} of grip` : null,
+      t.pullIn < -1 ? `pulls ${Math.round(-t.pullIn)} in toward the wall first` : null,
+      ...dynamic.reasons, ...dynamic.warnings].filter(Boolean).join(' · ');
+  }
   function betaRow(step, i, keyframes) {
-    const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · unbalanced catch' : '';
+    const move = keyframes?.moves[i];
+    const dynamic = move?.dynamic ? (move.dynamic.ok ? ' · throw checks out' : ' · throw fails check') : move?.catch.dynamic ? ' · unbalanced catch' : '';
     const row = document.createElement('li');
     const button = document.createElement('button');
     const hold = step.id == null ? null : holdMap.get(String(step.id));
@@ -348,6 +364,7 @@
       const settled = Math.min(last - 1, Math.ceil(last * (segment.catch + (1 - segment.catch) * .7)));
       seekBeta(segment.start + segment.frameTimes[settled]);
     });
+    if (move?.dynamic) button.title = dynoSummary(move.dynamic);
     row.append(button);
     if (step.movementType === 'hand match') row.classList.add('hand-match');
     return row;
@@ -361,13 +378,17 @@
       solveMs: betaRanking?.solveMs != null ? Math.round(betaRanking.solveMs) : null,
       chosenPlannerRank: ranked ? ranked[activeBetaIndex]?.index + 1 : null,
       dynamicMoves: keyframes.totals.dynamicMoves,
+      dynos: keyframes.moves.map((m, i) => (m.dynamic ? { move: i + 1, ok: m.dynamic.ok, summary: dynoSummary(m.dynamic),
+        durationsS: m.dynamic.trajectory.durations, peakJoint: m.dynamic.peakJoint } : null)).filter(Boolean),
       peakEffort: { ...keyframes.totals.peak, effort: Number(keyframes.totals.peak.effort.toFixed(2)) },
       infeasibleKeyframes: keyframes.totals.infeasibleKeyframes,
       maxForceResidualBW: Number(keyframes.totals.maxForceResidual.toFixed(3)),
       alternatives: ranked?.map((r, i) => ({ shownAs: i + 1, plannerRank: r.index + 1, score: Number(r.score.toFixed(1)), catchEffort: Number(r.catchEffort.toFixed(1)),
         peakEffort: Number(r.peak.toFixed(1)), infeasibleCatches: r.infeasible, unbalancedCatches: r.dynamic, plannerCost: Number(r.plannerCost.toFixed(1)) })),
     } : 'not solved yet';
-    return JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), skippedHandholds: result.skippedHandholds, holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', physical: legacyBeta ? 'unverified; no force, friction, grip, collision, or fall simulation' : 'static equilibrium with hold cones; no dynamics, collisions or falls' }, physics, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
+    return JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), skippedHandholds: result.skippedHandholds, holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', physical: legacyBeta ? 'unverified; no force, friction, grip, collision, or fall simulation' : result.steps.some((step) => step.dynamic)
+      ? 'static equilibrium with hold cones; dyno moves: CoM trajectory over contact force cones, then full-body dynamic loads and joint torques at load, takeoff and catch; no collisions or falls'
+      : 'static equilibrium with hold cones; no dynamics, collisions or falls' }, physics, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
   }
   function alternativeLabel() {
     if (betaAlternatives.length < 2) return 'One beta found';

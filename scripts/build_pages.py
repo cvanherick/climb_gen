@@ -35,6 +35,7 @@ hold_vectors_path = ROOT / "hold_vectors.js"
 app_path = ROOT / "app.js"
 animation_path = ROOT / "animation.js"
 ik_path = ROOT / "ik.js"
+dynamics_path = ROOT / "dynamics.js"
 pose_physics_path = ROOT / "pose_physics.js"
 planner_path = ROOT / "planner.js"
 route_generator_path = ROOT / "route_generator.js"
@@ -59,6 +60,7 @@ replacements = {
         f'<script src="./route_evaluator.js?v={cache_version(route_evaluator_path)}"></script>'
         f'<script src="./route_generator.js?v={cache_version(route_generator_path)}"></script>'
         f'<script src="./ik.js?v={cache_version(ik_path)}"></script>'
+        f'<script src="./dynamics.js?v={cache_version(dynamics_path)}"></script>'
         f'<script src="./pose_physics.js?v={cache_version(pose_physics_path)}"></script>'
         f'<script src="./animation.js?v={cache_version(animation_path)}"></script>'
         f'<script src="./board_3d.js?v={cache_version(board_3d_path)}"></script>'
@@ -80,7 +82,7 @@ if DIST.exists():
     shutil.rmtree(DIST)
 (DIST / "data").mkdir(parents=True)
 (DIST / "assets").mkdir()
-for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "hold_vectors.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "pose_physics.js", "planner.js", "styles.css"):
+for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "hold_vectors.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "dynamics.js", "pose_physics.js", "planner.js", "styles.css"):
     shutil.copy2(ROOT / name, DIST / name)
 shutil.copy2(ROOT / "data/tb2-mirror-40.js", DIST / "data/tb2-mirror-40.js")
 shutil.copy2(setting_data_path, DIST / "data" / setting_data_path.name)

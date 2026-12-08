@@ -13,12 +13,15 @@
    evaluation budgets, so results do not depend on machine speed.
 
    This is a static model: no momentum, so a catch that cannot be held
-   statically is reported as "dynamic". */
+   statically is reported as "dynamic". Planned dynamic moves (a planner step
+   with `dynamic`, see dynamics.js) are solved differently: see
+   solveDynamicMove. */
 (function (root, factory) {
-  const api = factory(root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null));
+  const api = factory(root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null),
+    root.ClimbGenDynamics || (typeof require === 'function' ? require('./dynamics') : null));
   root.ClimbGenPosePhysics = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
-})(globalThis, (IK) => {
+})(globalThis, (IK, Dynamics) => {
   // flagX/flagY: a flagged foot's toe relative to the pelvis (board plane);
   // searched only while a foot is off its hold.
   const VARIABLES = ['x', 'y', 'depth', 'pitch', 'theta', 'hipTheta', 'hipYaw', 'chestYaw',
@@ -36,7 +39,11 @@
   }
   // Every state has all variables (older 14-value seeds get a flag).
   const complete = (v, contacts, placements) => (v.length >= VARIABLES.length ? v : [...v, ...flagDefault(contacts, placements)]);
-  const BUDGET = { settled: 320, release: 160, catch: 160, rank: 90 };
+  const BUDGET = { settled: 320, release: 160, catch: 160, rank: 90, trajectory: 80 };
+  // Cost per square inch between a dynamic keyframe's CoM and the trajectory's.
+  const COM_TRACKING = 1;
+  // Ranking effort per unit of a dynamic move's screened demand.
+  const DYNAMIC_RANK_WEIGHT = 4;
   // Minimum distance (inches) of body points from the board face.
   const WALL_CLEARANCE = { pelvis: 6, neck: 5, head: 4.5, leftKnee: 2.5, rightKnee: 2.5, leftElbow: 2, rightElbow: 2, leftHip: 4.5, rightHip: 4.5 };
   const CLEARANCE_ENTRIES = Object.entries(WALL_CLEARANCE);
@@ -97,8 +104,8 @@
     const { contacts, placements, unloaded, overhangDeg = 40, previous } = context;
     const { pose, wall, feasibility } = kinematic(v, context);
     const d = pose.diagnostics;
-    if (reference && feasibility > reference.feasibility + 1e-6) return { v: projected(v, pose), feasibility, cost: Infinity, pose, effort: null };
-    const effort = IK.contactEffort(pose, { unloaded, warm: context.warm, overhangDeg });
+    if (reference && feasibility > reference.feasibility + 1e-6) return { v: projected(v, pose), input: v, feasibility, cost: Infinity, pose, effort: null };
+    const effort = IK.contactEffort(pose, { unloaded, warm: context.warm, overhangDeg, acceleration: context.acceleration });
     context.warm = effort.coefficients;
     let capPenalty = 0;
     for (const contact of effort.contacts) if (Number.isFinite(contact.cap)) capPenalty += 20 * Math.max(0, contact.magnitude - contact.cap) ** 2;
@@ -111,9 +118,12 @@
       if (context.flagging) for (let i = FLAG; i < FLAG + 2; i++) continuity += 0.003 * ((actual[i] ?? 0) - (previous[i] ?? 0)) ** 2;
     }
     const com = effort.center;
+    // A dynamic keyframe holds the CoM where the move's trajectory has it.
+    const tracking = context.comTarget ? COM_TRACKING * ((com.x - context.comTarget[0]) ** 2 + (com.y - context.comTarget[1]) ** 2
+      + (com.z - context.comTarget[2]) ** 2) : 0;
     const cost = effort.objective + capPenalty + 0.5 * d.articulationCost + 12 * d.bodyCollision + 4 * wall + continuity
-      + 0.004 * worldHeight(com, overhangDeg);
-    return { v: actual, feasibility, cost, pose, effort };
+      + 0.004 * worldHeight(com, overhangDeg) + tracking;
+    return { v: actual, input: v, feasibility, cost, pose, effort };
   }
   const better = (a, b) => {
     if (Math.abs(a.feasibility - b.feasibility) > 1e-6) return a.feasibility < b.feasibility;
@@ -208,8 +218,13 @@
   /* Solve one keyframe from several seeds: every seed and its relaxed variant
      is scored once, the two best get a short search, and the better one
      continues with the remaining budget. */
-  function* solveKeyframe(contacts, placements, { unloaded = null, seeds, previous = null, budget = BUDGET.settled, overhangDeg = 40, repair = 1 } = {}) {
-    const context = { contacts, placements, unloaded, overhangDeg, previous: previous && complete(previous, contacts, placements), warm: null, flagging: flagging(contacts) };
+  /* `acceleration` (board coordinates, g) and `comTarget` ([x, y, z]) make
+     it a dynamic keyframe: contacts carry gravity minus the inertial load and
+     the CoM is held near the trajectory's. */
+  function* solveKeyframe(contacts, placements, { unloaded = null, seeds, previous = null, budget = BUDGET.settled, overhangDeg = 40, repair = 1,
+    acceleration = null, comTarget = null } = {}) {
+    const context = { contacts, placements, unloaded, overhangDeg, previous: previous && complete(previous, contacts, placements), warm: null, flagging: flagging(contacts),
+      acceleration, comTarget };
     const unique = [];
     seeds = seeds.filter(Boolean).map((seed) => complete(seed, contacts, placements));
     // A flag gets two starting shapes: out to the far side, and tucked
@@ -270,16 +285,21 @@
         best = better(polished, best) ? polished : best;
       }
     }
-    // Rebuild the full pose (with fingers) and report.
-    const pose = poseFor(best.v, contacts, placements, { overhangDeg });
-    const effort = IK.contactEffort(pose, { unloaded, overhangDeg });
-    return { v: best.v, feasibility: best.feasibility, cost: best.cost, unloaded, report: summary(pose, effort, best) };
+    // Rebuild the full pose (with fingers) from the state that was scored:
+    // the projected state `v` the search continues from need not rebuild to
+    // exactly the same pose.
+    const state = best.input;
+    const pose = poseFor(state, contacts, placements, { overhangDeg });
+    const effort = IK.contactEffort(pose, { unloaded, overhangDeg, acceleration });
+    return { v: state, feasibility: best.feasibility, cost: best.cost, unloaded, report: summary(pose, effort, best) };
   }
   function summary(pose, effort, best) {
     return {
       effort: effort.effort, jointEffort: effort.jointEffort, gripEffort: effort.gripEffort,
       forceResidual: effort.forceResidual, torqueResidual: effort.torqueResidual, peakJoint: effort.peakJoint,
       contacts: effort.contacts.map((c) => ({ limb: c.limb, load: c.magnitude, capacityShare: c.capacityShare })),
+      // Torque about each joint over its rough capacity (IK.JOINT_CAPACITY).
+      jointShares: effort.jointLoads, centerOfMass: effort.center,
       maxAngleViolationDeg: pose.diagnostics.maxAngleViolationDeg, comfort: pose.diagnostics.articulationCost,
       maxMomentShare: Math.max(0, ...effort.contacts.map((c) => c.momentShare)),
       maxLoadShare: Math.max(0, ...effort.contacts.map((c) => c.capacityShare ?? 0)),
@@ -293,6 +313,7 @@
 
   /* Starting points. */
   function stanceSeed(torso, contacts, placements, overhangDeg = 40) {
+    if (contacts.leftFoot == null && contacts.rightFoot == null) return hangSeed(contacts, placements, overhangDeg);
     // The legacy hanging stance, used as one seed for the solver.
     const a = overhangDeg * Math.PI / 180, down = Math.cos(a), out = Math.sin(a);
     // With one foot flagged, the standing foot stands in for both.
@@ -321,7 +342,8 @@
   function* solvePlan(plan, placements, options = {}) {
     const overhangDeg = options.overhangDeg ?? 40;
     const budget = { ...BUDGET, ...(options.budget || {}) };
-    const total = budget.settled * (plan.steps.length + 1) + (budget.release + budget.catch) * plan.steps.length;
+    const total = budget.settled * (plan.steps.length + 1) + (budget.release + budget.catch) * plan.steps.length
+      + plan.steps.filter((step) => step.dynamic).length * (2 * budget.trajectory + budget.catch + 2 * VERIFY_BUDGET.stance);
     let done = 0;
     const tick = function* (generator, size) {
       let last = 0, step;
@@ -336,7 +358,15 @@
       seeds: [stanceSeed(plan.initialPose.torso, initialContacts, placements, overhangDeg), hangSeed(initialContacts, placements, overhangDeg)] }), budget.settled);
     const moves = [];
     let before = initial, contacts = initialContacts;
-    for (const step of plan.steps) {
+    for (const [index, step] of plan.steps.entries()) {
+      if (step.dynamic) {
+        const launchTorso = index ? plan.steps[index - 1].pose.torso : plan.initialPose.torso;
+        const move = yield* solveDynamicMove(step, contacts, before, launchTorso, placements, overhangDeg, budget, tick);
+        moves.push(move);
+        before = move.settled;
+        contacts = step.contacts;
+        continue;
+      }
       const planner = stanceSeed(step.pose.torso, step.contacts, placements, overhangDeg);
       // Stepping from a flag: the foot already carries nothing, so the
       // release is the previous stance.
@@ -364,8 +394,136 @@
     }
     return { initial, moves, totals: totals(initial, moves), budget };
   }
+  const comOf = (pose) => [pose.diagnostics.centerOfMass.x, pose.diagnostics.centerOfMass.y, pose.diagnostics.centerOfMass.z];
+  // Dynamic keyframes count as realisable when the full body can produce the
+  // trajectory's acceleration inside its contact cones and caps.
+  const realisable = (report) => report.forceResidual <= 0.05 && report.torqueResidual <= 1
+    && report.contacts.every((c) => (c.capacityShare ?? 0) <= 1.1);
+  // The trajectory problem (dynamics.js) for a dynamic step between solved
+  // launch and settled states: contact cones from each stance, with the
+  // shoulder (for its torque) and the CoM distance the stance reaches.
+  function trajectorySpec(step, contacts, launchState, settledState, placements, overhangDeg) {
+    const launchPose = poseFor(launchState, contacts, placements, { overhangDeg, jointsOnly: true });
+    const settledPose = poseFor(settledState, step.contacts, placements, { overhangDeg, jointsOnly: true });
+    const models = (pose, limbs) => limbs.map((limb) => {
+      const model = IK.contactModel(pose, limb), shoulder = limb.replace('Hand', 'Shoulder');
+      if (!model) return null;
+      if (limb.endsWith('Hand')) model.root = [pose.points[shoulder].x, pose.points[shoulder].y, pose.depth[shoulder]];
+      const com = comOf(pose);
+      model.reachMax = Math.hypot(com[0] - model.origin[0], com[1] - model.origin[1], com[2] - model.origin[2]) + 1;
+      return model;
+    }).filter(Boolean);
+    const loaded = Object.keys(IK.LIMBS).filter((limb) => contacts[limb] != null);
+    const { kept, screen } = step.dynamic;
+    const end = comOf(settledPose);
+    return { overhangDeg, movingLimb: step.limb, start: comOf(launchPose), end,
+      catchGuess: [screen.catchCom[0], screen.catchCom[1], end[2]],
+      phases: { drive: models(launchPose, loaded), flight: models(settledPose, kept), catch: models(settledPose, [...kept, step.limb]) },
+      durations: { flight: Math.max(0.05, screen.flightTime) } };
+  }
+  // A stance on `keyContacts` set up afresh from the planner's torso (small
+  // budget): a climber may settle differently before a throw than after the
+  // previous move.
+  const VERIFY_BUDGET = { stance: 120, trajectory: 8 };
+  const freshStance = (keyContacts, torso, placements, overhangDeg) => solveKeyframe(keyContacts, placements,
+    { overhangDeg, budget: VERIFY_BUDGET.stance, repair: 0.25, seeds: [stanceSeed(torso, keyContacts, placements, overhangDeg)] });
+  // Better throw first: valid, then lower optimisation score.
+  const betterThrow = (a, b) => (a.ok !== b.ok ? a.ok : a.score < b.score);
+  /* A dynamic move: the settled stance on the new holds, the CoM trajectory
+     between launch and settled stances (dynamics.js: drive with every launch
+     contact, flight on the kept contacts, catch), then full-body keyframes
+     along it under the trajectory's acceleration: load (the deepest point of
+     any countermovement, else the start of the drive), takeoff and catch
+     (the catch interval with the largest contact force). Their joint
+     torques over capacity are the move's torque check. */
+  function* solveDynamicMove(step, contacts, before, launchTorso, placements, overhangDeg, budget, tick) {
+    const seed = stanceSeed(step.pose.torso, step.contacts, placements, overhangDeg);
+    const chained = yield* tick(solveKeyframe(step.contacts, placements, { overhangDeg, previous: before.v,
+      budget: budget.settled, seeds: [seed, before.v] }), budget.settled);
+    // Throw from the stance the previous move left, and from stances set up
+    // afresh on the same holds; keep the better.
+    const fresh = { launch: yield* tick(freshStance(contacts, launchTorso, placements, overhangDeg), VERIFY_BUDGET.stance),
+      settled: yield* tick(freshStance(step.contacts, step.pose.torso, placements, overhangDeg), VERIFY_BUDGET.stance) };
+    let best = null;
+    for (const option of [{ launch: before, settled: chained }, fresh]) {
+      const spec = trajectorySpec(step, contacts, option.launch.v, option.settled.v, placements, overhangDeg);
+      const trajectory = yield* tick(Dynamics.optimizeMoveSteps(spec), budget.trajectory);
+      if (!best || betterThrow(trajectory, best.trajectory)) best = { ...option, spec, trajectory };
+    }
+    const { spec, trajectory, settled, launch } = best;
+    const { knots, intervals } = trajectory;
+    const first = (phase) => intervals.findIndex((iv) => iv.phase === phase);
+    const takeoffIndex = first('flight'), catchStart = first('catch');
+    // Progress of knot k from the start toward the takeoff point.
+    const drive = [0, 1, 2].map((i) => trajectory.takeoff.com[i] - spec.start[i]), driveLength = Math.hypot(...drive) || 1;
+    const along = (k) => [0, 1, 2].reduce((sum, i) => sum + (knots[k].com[i] - spec.start[i]) * drive[i] / driveLength, 0);
+    let loadIndex = 0;
+    for (let k = 1; k < takeoffIndex; k++) if (along(k) < along(loadIndex) - 0.5) loadIndex = k;
+    const contactForce = (iv) => Math.hypot(...Object.values(iv.forces).reduce((f, x) => [f[0] + x[0], f[1] + x[1], f[2] + x[2]], [0, 0, 0]));
+    let catchIndex = catchStart;
+    for (let i = catchStart; i < intervals.length; i++) if (contactForce(intervals[i]) > contactForce(intervals[catchIndex])) catchIndex = i;
+    // Seeds: each nearby state, and the same state translated so its CoM
+    // starts at the trajectory's.
+    const toward = (v, keyContacts, target) => {
+      const com = comOf(poseFor(v, keyContacts, placements, { overhangDeg, jointsOnly: true }));
+      return [v[0] + target[0] - com[0], v[1] + target[1] - com[1], v[2] + target[2] - com[2], ...v.slice(3)];
+    };
+    const keyframe = (keyContacts, index, interval, previous, states, size) => {
+      const target = knots[index].com;
+      return tick(solveKeyframe(keyContacts, placements, { overhangDeg, previous, budget: size, acceleration: intervals[interval].acceleration,
+        comTarget: target, seeds: states.flatMap((v) => [v, toward(v, keyContacts, target)]) }), size);
+    };
+    const load = yield* keyframe(contacts, loadIndex, loadIndex, launch.v, [launch.v], budget.release);
+    const takeoff = yield* keyframe(contacts, takeoffIndex, takeoffIndex - 1, load.v, [load.v, launch.v], budget.catch);
+    const caught = yield* keyframe(step.contacts, catchIndex, catchIndex, takeoff.v, [settled.v, takeoff.v], budget.catch);
+    caught.dynamic = false;
+    const keyframes = { load, takeoff, catch: caught };
+    let peakJoint = { joint: null, share: 0, keyframe: null };
+    for (const [name, frame] of Object.entries(keyframes)) {
+      const joint = frame.report.peakJoint;
+      if (joint?.load > peakJoint.share) peakJoint = { joint: joint.joint, share: joint.load, keyframe: name };
+    }
+    const unrealisable = Object.entries(keyframes).filter(([, frame]) => !realisable(frame.report)).map(([name]) => name);
+    const reasons = [...trajectory.reasons];
+    if (unrealisable.length) reasons.push(`the full body cannot produce the ${unrealisable.join(', ')} forces`);
+    // Joint capacities are rough maxima, and static stances can exceed them
+    // too, so an overload is reported as strain rather than infeasibility.
+    const warnings = Object.entries(keyframes).map(([name, frame]) => [name, frame.report.peakJoint])
+      .filter(([, joint]) => joint?.load > 1).map(([name, joint]) => `${joint.joint} at ${(100 * joint.load).toFixed(0)}% of capacity at ${name}`);
+    return {
+      limb: step.limb, id: step.id, release: load, takeoff, catch: caught, settled,
+      dynamic: {
+        ok: !reasons.length, reasons, warnings, kept: step.dynamic.kept, released: step.dynamic.released, trajectory, peakJoint,
+        times: { load: knots[loadIndex].t, takeoff: knots[takeoffIndex].t, catch: knots[catchStart].t, end: knots.at(-1).t },
+      },
+    };
+  }
+  /* Check a plan's dynamic moves without solving the whole beta: for each,
+     its launch and landing stances from the planner's poses and the
+     trajectory between them, on small budgets. A generator (yields
+     progress); returns one verdict per dynamic step: { index, ok, reasons }. */
+  // Verification asks for this much strength in reserve: stances solved on
+  // small budgets differ a little from the full solve's.
+  const VERIFY_MAX_SHARE = 0.9;
+  function* verifyDynamics(plan, placements, options = {}) {
+    const overhangDeg = options.overhangDeg ?? 40;
+    const verdicts = [];
+    let contacts = plan.initialContacts, torso = plan.initialPose.torso;
+    for (const [index, step] of plan.steps.entries()) {
+      if (step.dynamic) {
+        const launch = yield* freshStance(contacts, torso, placements, overhangDeg);
+        const settled = yield* freshStance(step.contacts, step.pose.torso, placements, overhangDeg);
+        const move = yield* Dynamics.optimizeMoveSteps(trajectorySpec(step, contacts, launch.v, settled.v, placements, overhangDeg),
+          { budget: VERIFY_BUDGET.trajectory });
+        verdicts.push({ index, ok: move.ok && move.maxCapacityShare <= VERIFY_MAX_SHARE, reasons: move.reasons });
+      }
+      contacts = step.contacts;
+      torso = step.pose.torso;
+    }
+    return verdicts;
+  }
   function totals(initial, moves) {
-    const frames = [initial, ...moves.flatMap((m) => [m.release, m.catch, m.settled])];
+    const frames = [initial, ...moves.flatMap((m) => [m.release, ...(m.takeoff ? [m.takeoff] : []), m.catch, m.settled])];
     let peak = { effort: 0, move: null, joint: null };
     moves.forEach((m, i) => {
       for (const key of ['release', 'catch', 'settled']) if (m[key].report.effort > peak.effort) peak = { effort: m[key].report.effort, move: i + 1, phase: key, joint: m[key].report.peakJoint?.joint };
@@ -375,6 +533,7 @@
       meanEffort: frames.reduce((s, f) => s + f.report.effort, 0) / frames.length,
       peak,
       dynamicMoves: moves.map((m, i) => (m.catch.dynamic ? i + 1 : null)).filter(Boolean),
+      dynos: moves.map((m, i) => (m.dynamic ? { move: i + 1, ok: m.dynamic.ok, reasons: m.dynamic.reasons } : null)).filter(Boolean),
       infeasibleKeyframes: frames.filter((f) => !f.report.feasible).length,
       maxForceResidual: Math.max(...frames.map((f) => f.report.forceResidual)),
     };
@@ -393,12 +552,15 @@
     for (const step of plan.steps) {
       const seeds = [stanceSeed(step.pose.torso, step.contacts, placements, overhangDeg), previous];
       // Ranking needs a rough score: a quarter of the repair budget.
-      let done = 0, result, iterator = solveKeyframe(step.contacts, placements, { overhangDeg, unloaded: step.limb, previous, budget, seeds, repair: 0.25 });
+      // A dynamic move's catch is loaded at once; its throw is scored by the
+      // planner's dynamic screen.
+      let done = 0, result, iterator = solveKeyframe(step.contacts, placements, { overhangDeg, unloaded: step.dynamic ? null : step.limb, previous, budget, seeds, repair: 0.25 });
       while (!(result = iterator.next()).done) if (result.value - done >= 50) { done = result.value; yield 50; }
       const r = result.value.report;
-      catchEffort += r.effort; peak = Math.max(peak, r.effort);
+      const effort = r.effort + (step.dynamic ? DYNAMIC_RANK_WEIGHT * step.dynamic.screen.demand : 0);
+      catchEffort += effort; peak = Math.max(peak, effort);
       if (!r.feasible) infeasible++;
-      if (!r.balanced) dynamic++;
+      if (!r.balanced && !step.dynamic) dynamic++;
       previous = result.value.v;
     }
     return { catchEffort, peak, infeasible, dynamic, score: catchEffort + 3 * peak + 100 * infeasible + 0.3 * (plan.cost || 0) };
@@ -439,6 +601,7 @@
   }
   const solveAsync = (plan, placements, options = {}) => runAsync(solvePlan(plan, placements, options), options);
   const solveBestAsync = (alternatives, placements, options = {}) => runAsync(solveBest(alternatives, placements, options), options);
+  const verifyDynamicsAsync = (plan, placements, options = {}) => runAsync(verifyDynamics(plan, placements, options), options);
 
   /* Nudge an in-between body state (between two solved keyframes) back inside
      the hard joint limits while staying as close as possible to it. Kinematic
@@ -488,5 +651,5 @@
     return { x: pose.points[limb].x, y: pose.points[limb].y, z: pose.depth[limb] };
   }
   return { VARIABLES, BUDGET, inputs, poseFor, flagPoint, complete, evaluate, solveKeyframe, solvePlan, solvePlanSync, rankPlan, solveBest,
-    solveAsync, solveBestAsync, stanceSeed, hangSeed, repairState, timelineEffort };
+    solveAsync, solveBestAsync, verifyDynamics, verifyDynamicsAsync, stanceSeed, hangSeed, repairState, timelineEffort };
 });
