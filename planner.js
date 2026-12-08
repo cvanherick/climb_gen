@@ -35,6 +35,9 @@
     const handholds = [...starts, ...required];
     const footTargets = holds.filter(h => h.role !== 7);
     const middleIds = required.filter(h => h.role === 6).map(idOf);
+    const mustUse = new Set((options.requiredHandIds || []).map(String));
+    const skip = options.allowSkipping ? Math.min(2, Math.max(1, Math.floor(middleIds.length / 3))) : 0;
+    const minimumUsed = Math.max(1, middleIds.length - skip);
     const finishes = required.filter(h => h.role === 7);
     const finishIds = new Set(finishes.map(idOf));
     const finishY = Math.min(...finishes.map(h => h.position.y));
@@ -59,31 +62,28 @@
     // A board can have one reachable foothold at the start and another high
     // foothold intended for later. Try a toe match after all split stances.
     stances.sort((a, b) => Number(a.matched) - Number(b.matched) || a.score - b.score);
-    let initial, initialPose;
+    const initial = [];
     for (const stance of stances) {
       const contacts = { leftHand: idOf(left), rightHand: idOf(right), leftFoot: stance.leftFoot, rightFoot: stance.rightFoot };
       const pose = IK.solve(contacts, placements, null, { overhangDeg });
-      if (feasible(pose)) { initial = contacts; initialPose = pose; break; }
+      if (!feasible(pose)) continue;
+      initial.push({ contacts, initialContacts: contacts, initialPose: pose, visited: new Set(), pose, g: initial.length * .15, path: [], depth: 0 });
+      if (initial.length >= (options.numStartingStances ?? 1)) break;
     }
-    if (!initialPose) return { ok: false, reason: 'No contact sequence with a reachable starting stance on the selected feet.', expanded: 0 };
-    const initialVisited = new Set();
-    const state = { contacts: initial, initialContacts: { ...initial }, visited: initialVisited, pose: initialPose, g: 0, path: [], depth: 0 };
-    // Pose and last move stay in each search node and affect the objective. We
-    // canonicalize equivalent contact/visited states to keep the beam bounded.
-    const keyOf = (s) => `${LIMBS.map((l) => s.contacts[l]).join(',')}|${[...s.visited].sort().join(',')}`;
-    const seen = new Map([[keyOf(state), 0]]);
-    const atFinish = s => finishIds.has(s.contacts.leftHand) && finishIds.has(s.contacts.rightHand)
+    if (!initial.length) return { ok: false, reason: 'No contact sequence with a reachable starting stance on the selected feet.', expanded: 0 };
+    const keyOf = (s) => `${LIMBS.map(l => s.contacts[l]).join(',')}|${[...s.visited].sort().join(',')}`;
+    const seen = new Map(initial.map(state => [keyOf(state), state.g]));
+    const missingMiddle = s => Math.max(0, minimumUsed - middleIds.filter(id => s.visited.has(id)).length,
+      middleIds.filter(id => mustUse.has(id) && !s.visited.has(id)).length);
+    const atFinish = s => missingMiddle(s) === 0 && finishIds.has(s.contacts.leftHand) && finishIds.has(s.contacts.rightHand)
       && (finishIds.size === 1 || s.contacts.leftHand !== s.contacts.rightHand);
-    const nextTargets = s => {
-      const middle = required.filter(h => h.role === 6 && !s.visited.has(idOf(h)));
-      return middle.length ? middle : finishes;
-    };
+    const nextTargets = s => missingMiddle(s) ? required.filter(h => h.role === 6 && !s.visited.has(idOf(h))) : finishes;
     const heuristic = s => {
       const hands = [lookup(s.contacts.leftHand), lookup(s.contacts.rightHand)];
       const targets = nextTargets(s);
       const nearest = Math.min(...targets.map(h => Math.min(...hands.map(p => distance(p, h.position)))));
       const feetY = (lookup(s.contacts.leftFoot).y + lookup(s.contacts.rightFoot).y) / 2;
-      const missingHands = middleIds.filter(id => !s.visited.has(id)).length
+      const missingHands = missingMiddle(s)
         + Number(!finishIds.has(s.contacts.leftHand)) + Number(!finishIds.has(s.contacts.rightHand));
       // Estimate both hand placements and the footwork needed to bring the hips
       // within reaching distance of the finish. This gives a useful step-up a
@@ -102,8 +102,8 @@
       leg * 2 + body.hipWidth + 1,
     ];
     const contactPoses = new Map();
-    state.remaining = heuristic(state);
-    let beam = [state], expanded = 0, invalidTransitions = 0, bestPartial = state;
+    for (const state of initial) state.remaining = heuristic(state);
+    let beam = initial, expanded = 0, invalidTransitions = 0, bestPartial = initial[0];
     // Goals reached so far. With alternativeDepthSlack > 0 the search keeps
     // going for that many more depths to collect distinct sequences (they may
     // be a move or two longer), e.g. for a physics pass to choose between.
@@ -115,10 +115,11 @@
       collected.sort((a, b) => a.g - b.g);
       const alternatives = [], signatures = new Set();
       for (const goal of collected) {
-        const signature = goal.path.map((step) => `${step.limb}:${step.id}`).join('|');
+        const signature = [...Object.values(goal.initialContacts), ...goal.path.map(step => `${step.limb}:${step.id}`)].join('|');
         if (signatures.has(signature)) continue;
         signatures.add(signature);
-        alternatives.push(result(goal, initialPose, expanded, true, { invalidTransitions, elapsedMs: Date.now() - startedAt }));
+        alternatives.push(result(goal, goal.initialPose, expanded, true, { invalidTransitions, elapsedMs: Date.now() - startedAt,
+          skippedHandholds: middleIds.filter(id => !goal.visited.has(id)) }));
         if (alternatives.length >= wanted) break;
       }
       return { ...alternatives[0], alternatives };
@@ -137,7 +138,7 @@
         if (expanded >= maxExpanded) break;
         expanded++;
         yield { expanded };
-        const middleComplete = middleIds.every(id => current.visited.has(id));
+        const middleComplete = missingMiddle(current) === 0;
         for (let li = 0; li < LIMBS.length; li++) {
           const limb = LIMBS[li], isHand = li < 2;
           const otherLimbs = LIMBS.filter(other => other !== limb);
@@ -184,6 +185,17 @@
             const releaseDistance = IK.outsideHullDistance(releaseCom, supportHull);
             const supportPenalty = (style === 'dynamic' ? 0.28 : 0.60) * Math.min(3, (releaseDistance / 16) ** 2);
             const feetSpan = distance(lookup(contacts.leftFoot), lookup(contacts.rightFoot));
+            const handDemand = isHand && !canMatch
+              ? Math.min(1, Math.max(0, releaseDistance - 4) / 14) * Math.min(1, torsoMove / 14)
+              : 0;
+            const plantedHand = isHand ? oppositeLimb[limb] : null;
+            let pullTransition = 0;
+            if (plantedHand) {
+              const point = lookup(current.contacts[plantedHand]);
+              const shoulder = plantedHand.replace('Hand', 'Shoulder');
+              const a = current.pose.points[shoulder], b = pose.points[shoulder];
+              if (a && b) pullTransition = IK.directionPenalty(point, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }).cost;
+            }
             const stancePenalty = 0.4 * Math.max(0, 1 - feetSpan / 12);
             const isHighFoot = !isHand && targetPosition.y > pose.torso.y - 4 && targetPosition.y > oldPosition.y + 8;
             const opposite = lookup(contacts[oppositeLimb[limb]]);
@@ -193,6 +205,7 @@
             if (canMatch) movementType = isHand ? 'hand match' : 'foot match';
             else if (crossesContact) movementType = isHand ? 'cross-through' : 'step through';
             else if (!isHand) movementType = isHighFoot ? 'high foot' : 'foot reposition';
+            else if (handDemand >= .36 && movement >= 15) movementType = 'deadpoint-like';
             else if (current.path.at(-1)?.limb === limb) movementType = 'hand bump';
             else if (pose.torso.y > current.pose.torso.y + 5 && current.path.at(-1)?.limb.endsWith('Foot')) movementType = 'stand and reach';
             else movementType = movement > arm ? 'long reach' : 'reach';
@@ -204,9 +217,8 @@
             const highFootPenalty = isHighFoot
               ? weights.highFoot * Math.min(2, (targetPosition.y - pose.torso.y + 4) / 20)
               : 0;
-            const lungeBias = isHand && movement > 18
-              ? (style === 'power' || style === 'dynamic' ? -0.24 : staticStyle ? 0.18 : 0) * Math.min(1, (movement - 18) / 18)
-              : 0;
+            const lungeBias = style === 'dynamic' ? -.55 * handDemand
+              : (staticStyle ? .44 * handDemand : 0) - (style === 'power' && isHand ? Math.min(.2, movement / 180) : 0);
             let sequenceBias = 0;
             if (isHand && target.role === 6 && intent === 'foot-led reach') {
               const last = current.path.at(-1);
@@ -224,12 +236,12 @@
             } else if (isHand && target.role === 6 && intent === 'cross-through' && crossesContact) {
               sequenceBias -= .46 * Math.min(1, movement / 30);
             }
-            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + sequenceBias;
+            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + sequenceBias + .36 * pullTransition;
             const next = {
-              contacts, initialContacts: current.initialContacts, visited, pose, depth: depth + 1,
+              contacts, initialContacts: current.initialContacts, initialPose: current.initialPose, visited, pose, depth: depth + 1,
               g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + weights.stability * diag.stabilityCost + (diag.holdDirectionCost || 0) * 0.5 + (diag.footDifficultyCost || 0) * 0.15 + (diag.handDifficultyCost || 0) * 0.1 + (diag.handGripCost || 0) * 0.15 + repeatsLimb + movementQualityPenalty,
               path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement,
-                stepRise: targetPosition.y - oldPosition.y, releaseSupportDistance: releaseDistance,
+                stepRise: targetPosition.y - oldPosition.y, releaseSupportDistance: releaseDistance, dynamicDemand: handDemand, pullTransition,
                 movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag }],
             };
             const key = keyOf(next), previousCost = seen.get(key);
@@ -251,6 +263,52 @@
     return { ok, steps: state.path, initialContacts: state.initialContacts, initialPose, finalContacts: state.contacts, finalPose: state.pose, expanded, ...searchStats, cost: state.g,
       diagnostics: { maxReachViolation: Math.max(0, ...state.path.map((s) => s.diagnostics.maxReachViolation)), maxAngleViolationDeg: Math.max(0, ...state.path.map((s) => s.diagnostics.maxAngleViolationDeg)), maxSegmentResidual: Math.max(0, ...state.path.map((s) => s.diagnostics.maxSegmentResidual || 0)), maxHoldDirectionCost: Math.max(0, ...state.path.map((s) => s.diagnostics.holdDirectionCost || 0)), maxEstimatedStabilityCost: Math.max(0, ...state.path.map((s) => s.diagnostics.stabilityCost)) } };
   }
+  // Compare a short, recorded reach with one alternate foot placement. A
+  // similar assumed climber and landing hold make the two stances comparable.
+  function compareReach({ contacts, hand, target, footholds }, placements, options = {}) {
+    const get = id => IK.lookup(placements, id);
+    if (!['leftHand', 'rightHand'].includes(hand) || !get(target)
+      || !LIMBS.every(limb => get(contacts[limb]))) return null;
+    const overhangDeg = options.overhangDeg ?? 40;
+    const valid = pose => pose && pose.diagnostics.maxReachViolation <= .75
+      && pose.diagnostics.maxFootHeightViolation < .05 && pose.diagnostics.maxSegmentResidual <= .25;
+    const scale = Number.isFinite(options.heightCm) ? options.heightCm / 175 : 1;
+    const body = Object.fromEntries(Object.entries(IK.DEFAULT_BODY).filter(([key]) => !key.endsWith('Limit'))
+      .map(([key, value]) => [key, value * scale]));
+    const solve = (anchors, previous) => IK.solve(anchors, placements, previous?.torso,
+      { overhangDeg, previousPose: previous, body, iterations: 8 });
+    const initial = solve(contacts);
+    if (!valid(initial)) return null;
+    const observed = solve({ ...contacts, [hand]: target }, initial);
+    const score = (setup, catchPose, anchors) => {
+      const c = catchPose.diagnostics;
+      const held = LIMBS.filter(limb => limb !== hand).map(limb => get(anchors[limb]));
+      const from = setup.diagnostics.centerOfMass, to = c.centerOfMass;
+      const release = IK.outsideHullDistance({ x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }, IK.convexHull(held));
+      return release / 15 + .36 * c.holdDirectionCost + .18 * c.footDifficultyCost + .05 * c.articulationCost;
+    };
+    const original = valid(observed) ? score(initial, observed, contacts) : null;
+    let best = null;
+    for (const foot of ['leftFoot', 'rightFoot']) {
+      const from = get(contacts[foot]);
+      const candidates = footholds.filter(id => get(id) && !Object.values(contacts).includes(id) && id !== target)
+        .map(id => ({ id, distance: Math.hypot(from.x - get(id).x, from.y - get(id).y) }))
+        .filter(row => row.distance <= 32).sort((a, b) => a.distance - b.distance).slice(0, 8);
+      for (const candidate of candidates) {
+        const anchors = { ...contacts, [foot]: candidate.id };
+        const setup = solve(anchors, initial);
+        if (!valid(setup)) continue;
+        const catchPose = solve({ ...anchors, [hand]: target }, setup);
+        if (!valid(catchPose)) continue;
+        const effort = score(setup, catchPose, anchors);
+        const rank = effort + candidate.distance / 90;
+        if (!best || rank < best.rank) best = { foot, holdId: candidate.id, setupPose: setup, catchPose,
+          setupContacts: anchors, catchContacts: { ...anchors, [hand]: target }, rank, effort };
+      }
+    }
+    if (!best || (original != null && best.effort > original + .30)) return null;
+    return { ...best, originalEstimate: original, lowerModeledDemand: original != null && best.effort < original - .12 };
+  }
   function plan(problem, placements, options = {}) {
     const iterator = search(problem, placements, options);
     while (true) { const step = iterator.next(); if (step.done) return step.value; }
@@ -260,20 +318,23 @@
     return new Promise((resolve) => {
       const pump = () => {
         try {
-          if (options.signal?.aborted) {
-            iterator.return();
-            resolve({ ok: false, reason: 'Planning cancelled.', expanded: 0 });
-            return;
-          }
-          // One full beam-expansion pass can be costly, so yield to the browser
-          // after each expanded state to keep paint and buttons responsive.
-          const step = iterator.next();
-          if (step.done) resolve(step.value);
-          else { options.onProgress?.(step.value.expanded); setTimeout(pump, 0); }
+          const deadline = performance.now() + 10;
+          let step;
+          do {
+            if (options.signal?.aborted) {
+              iterator.return();
+              resolve({ ok: false, reason: 'Planning cancelled.', expanded: step?.value.expanded ?? 0 });
+              return;
+            }
+            step = iterator.next();
+            if (step.done) { resolve(step.value); return; }
+          } while (performance.now() < deadline);
+          options.onProgress?.(step.value.expanded);
+          setTimeout(pump, 0);
         } catch (error) { resolve({ ok: false, reason: error?.message || 'Planner failed.', expanded: 0 }); }
       };
       setTimeout(pump, 0);
     });
   }
-  return { plan, planAsync, LIMBS };
+  return { plan, planAsync, compareReach, LIMBS };
 });

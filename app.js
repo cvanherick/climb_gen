@@ -116,6 +116,7 @@
     }
   }
   function drawBoard(route = null, activeStep = -1, figure = null) {
+    $('focus-climber').disabled = !figure;
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
       const show=$('board-3d-forces').checked;
@@ -168,7 +169,8 @@
   });
   $('board-3d-tools').addEventListener('click', event => {
     const action = event.target.closest('[data-camera]')?.dataset.camera;
-    if (action === 'closer' || action === 'farther') spatialView.zoom(action === 'closer' ? 0.86 : 1.16);
+    if (action === 'climber' && currentPose) spatialView.focus(currentPose.points.neck, 115, currentPose.depth?.neck);
+    else if (action === 'closer' || action === 'farther') spatialView.zoom(action === 'closer' ? 0.86 : 1.16);
     else if (action) spatialView.preset(action);
   });
   $('board-3d-canvas').addEventListener('webglcontextlost', () => {
@@ -245,56 +247,27 @@
   function routeHolds(record) {
     return record.holds.map(([id, role]) => ({ id, role }));
   }
-  const generationBackend = document.documentElement.dataset.generationBackend === 'true';
-  $('generation-model-field').hidden = !generationBackend;
-
-  async function fetchCandidates(query) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      const response = await fetch('./api/candidates', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(query), signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`Model service returned HTTP ${response.status}`);
-      return await response.json();
-    } finally {
-      clearTimeout(timer);
-    }
-  }
   async function sampleProblem() {
     const sequence = generationSequence;
     generationSequence = (generationSequence + 1) >>> 0;
-    const targetGrade = $('grade-select').value;
+    const grade = $('grade-select').value;
     const climbStyle = $('style-select').value;
     const typedName = $('climb-name').value.trim();
     const climbName = typedName || `Climb ${String(generatedCount + 1).padStart(2, '0')}`;
-    const model = generationBackend ? $('generation-model').value : 'hybrid';
-    const requireModel = generationBackend && model !== 'hybrid';
-    let modelBatch;
-    if (generationBackend) {
-      $('tb2-generation-status').textContent = 'Sampling new climbs…';
-      try {
-        modelBatch = await fetchCandidates({ grade: targetGrade, style: climbStyle, name: climbName,
-          sequence, model });
-      } catch (error) {
-        if (requireModel) throw error;
-        console.warn('Live models unavailable. Using local TB2 generation.', error);
-      }
-    }
     const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-    const candidate = await routeGenerator.generatePlayable(
-      { grade: modelBatch?.grade || targetGrade, name: climbName, sequence, style: climbStyle },
-      (variant) => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
-        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, movementIntent: variant.source.movementIntent,
-      }),
-      { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3, modelCandidates: modelBatch?.candidates, requireModel,
+    const candidate = await routeGenerator.generatePlayable({ grade, name: climbName, sequence, style: climbStyle },
+      variant => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
+        maxExpanded: 420, beamWidth: 24, maxDepth: 26, style: climbStyle, movementIntent: variant.source.movementIntent,
+        allowSkipping: true, requiredHandIds: variant.source.cruxHolds,
+      }), {
+        maxChecks: 7, styleCandidates: 2, refineFeet: true,
         assessMotion: plan => ClimbGenAnimation.create(plan, anchors, { probe: true }),
         onProgress: (attempt, total) => {
-          $('tb2-generation-status').textContent = `Checking climb ${attempt} of ${total}…`;
+          $('tb2-generation-status').textContent = `Forerunning climb ${attempt} of ${total}…`;
         },
-      },
-    );
+        onRefine: () => { $('tb2-generation-status').textContent = 'Checking a foothold adjustment…'; },
+        onCandidateError: error => console.warn('Skipped a failed TB2 candidate.', error),
+      });
     return {
       holds: routeHolds(candidate),
       source: candidate.source,
@@ -332,9 +305,8 @@
     $('playback-alternative').disabled = true;
     currentPose = null;
     betaPlaybackIndex = 0;
-    const source = problem.source.model;
-    $('board-status').textContent = source === 'rnn' ? 'RNN generated' : source === 'diffusion' ? 'Diffusion generated'
-      : generationBackend ? 'Local generation' : 'Problem ready';
+    $('board-status').textContent = 'Problem ready';
+    $('tb2-result').dataset.generator = problem.source.model || problem.source.templateKind;
     $('board-status').classList.add('ready');
     $('sequence-list').replaceChildren();
     showTB2Step('result');
@@ -360,7 +332,7 @@
       : `SOLVING BODY POSES ${Math.min(99, Math.round(100 * progress.done / Math.max(1, progress.total)))}%`;
   }
   function betaRow(step, i, keyframes) {
-    const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · dynamic' : '';
+    const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · unbalanced catch' : '';
     return sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}${dynamic}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand');
   }
   function plannerReport(result) {
@@ -378,7 +350,7 @@
       alternatives: ranked?.map((r, i) => ({ shownAs: i + 1, plannerRank: r.index + 1, score: Number(r.score.toFixed(1)), catchEffort: Number(r.catchEffort.toFixed(1)),
         peakEffort: Number(r.peak.toFixed(1)), infeasibleCatches: r.infeasible, unbalancedCatches: r.dynamic, plannerCost: Number(r.plannerCost.toFixed(1)) })),
     } : 'not solved yet';
-    return JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', physical: legacyBeta ? 'unverified; no force, friction, grip, collision, or fall simulation' : 'static equilibrium with hold cones; no dynamics, collisions or falls' }, physics, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
+    return JSON.stringify({ expandedStates: result.expanded, invalidTransitions: result.invalidTransitions, planningTimeMs: result.elapsedMs, weightedCost: Number(result.cost.toFixed(2)), skippedHandholds: result.skippedHandholds, holdDirectionCost: result.diagnostics.maxHoldDirectionCost, holdDifficultySource: 'provisional manufacturer-chart tiers; grade model uses community route labels', movementTypes: [...new Set(result.steps.map((step) => step.movementType))], feasibility: { geometry: result.diagnostics.maxReachViolation < 0.25 ? 'modeled limb reach satisfied' : 'reach warning', kinematics: result.diagnostics.maxAngleViolationDeg < 1 && result.diagnostics.maxSegmentResidual < 0.1 ? 'modeled joint and segment limits satisfied' : 'pose warning', physical: legacyBeta ? 'unverified; no force, friction, grip, collision, or fall simulation' : 'static equilibrium with hold cones; no dynamics, collisions or falls' }, physics, centerOfMassApproximation: result.initialPose.diagnostics.centerOfMass, maxReachViolation: result.diagnostics.maxReachViolation, maxJointAngleLimitViolationDeg: result.diagnostics.maxAngleViolationDeg, maxTwoSegmentLengthResidual: result.diagnostics.maxSegmentResidual }, null, 2);
   }
   function alternativeLabel() {
     if (betaAlternatives.length < 2) return 'One beta found';
@@ -421,7 +393,8 @@
       // The physics pass compares several betas; plan a wider set if needed.
       let result = problem.betaPlan;
       if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
-        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
+        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, allowSkipping: true, requiredHandIds: problem.source.cruxHolds,
+          numStartingStances: 2, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
       }
       if (stale()) return;
       if (!result.ok) {
@@ -592,7 +565,6 @@
     button.disabled = true;
     $('tb2-back').disabled = true;
     $('climb-name').readOnly = true;
-    $('generation-model').disabled = true;
     button.textContent = 'Generating…';
     $('tb2-generation-status').textContent = 'Finding a climb…';
     window.setTimeout(async () => {
@@ -601,15 +573,12 @@
         $('tb2-generation-status').textContent = '';
       } catch (error) {
         console.error('ClimbGen route generation failed', error);
-        $('tb2-generation-status').textContent = generationBackend && $('generation-model').value !== 'hybrid'
-          ? 'That model did not produce a reachable climb. Try again or choose RNN + diffusion.'
-          : 'No reachable climb found. Try again or change the style or grade.';
+        $('tb2-generation-status').textContent = 'No suitable climb found. Try again or change the style or grade.';
       } finally {
         generating = false;
         button.disabled = false;
         $('tb2-back').disabled = false;
         $('climb-name').readOnly = false;
-        $('generation-model').disabled = false;
         button.textContent = 'Generate climb';
         const pending = afterGeneration;
         afterGeneration = null;
@@ -813,7 +782,7 @@
     for (const hold of dataset.placements) holdMap.set(String(hold.id), hold);
     ClimbGenHoldSpectrum.apply(holdMap);
     initHoldProfiles();
-    routeGenerator = ClimbGenRouteGenerator.create(dataset);
+    routeGenerator = ClimbGenRouteGenerator.create(dataset, { placements: holdMap });
     const styles = ClimbGenRouteGenerator.styles;
     $('style-select').replaceChildren(...Object.entries(styles).map(([id, style]) => new Option(style.label, id)));
     function describeStyle() {

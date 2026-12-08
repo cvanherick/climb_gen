@@ -22,6 +22,7 @@ def analysis_version(name):
 
 data_path = ROOT / "data/tb2-mirror-40.js"
 setting_data_path = ROOT / "data/tb2-setting-data.js"
+transformer_pool_path = ROOT / "data/tb2-transformer-pool.js"
 route_evaluator_data_path = ROOT / "data/tb2-route-evaluator.js"
 spectrum_path = ROOT / "data/tb2-hold-spectrum.js"
 spectrum_api_path = ROOT / "hold_spectrum.js"
@@ -47,6 +48,7 @@ replacements = {
         f'<script src="./data/tb2-mirror-40.js?v={cache_version(data_path)}"></script>'
         f'<script src="./data/{setting_data_path.name}?v={cache_version(setting_data_path)}"></script>'
         f'<script src="./data/tb2-route-evaluator.js?v={cache_version(route_evaluator_data_path)}"></script>'
+        f'<script src="./data/{transformer_pool_path.name}?v={cache_version(transformer_pool_path)}"></script>'
     ),
     "<!-- INLINE_MODELS -->": (
         f'<script src="./hold_spectrum.js?v={cache_version(spectrum_api_path)}"></script>'
@@ -81,6 +83,7 @@ for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "hold_vecto
 shutil.copy2(ROOT / "data/tb2-mirror-40.js", DIST / "data/tb2-mirror-40.js")
 shutil.copy2(setting_data_path, DIST / "data" / setting_data_path.name)
 shutil.copy2(route_evaluator_data_path, DIST / "data/tb2-route-evaluator.js")
+shutil.copy2(transformer_pool_path, DIST / "data" / transformer_pool_path.name)
 for image in (ROOT / "assets").glob("tb2-12x12-mirror-*.png"):
     shutil.copy2(image, DIST / "assets" / image.name)
 shutil.copy2(ROOT / "index.html", DIST / "index.html")

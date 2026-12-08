@@ -16,7 +16,7 @@ from train_diffusion import (GRADES, MODEL_PATH as DIFFUSION_PATH, NUM_STEPS, RO
                              route_passes_app_quality, sample_diffusion)
 from train_rnn import MODEL_PATH as RNN_PATH, SequentialSampler, hand_mirror, hand_signature
 
-MODES = ("hybrid", "rnn", "diffusion")
+GENERATION_MODE = "hybrid"
 STYLES = ("any", "static", "dynamic", "traverse", "compression", "footwork", "cross", "power", "sustained")
 
 
@@ -98,9 +98,7 @@ class GenerationModels:
                         return result
             return result
 
-        if mode == "rnn":
-            result = collect(self.rnn.sample, "rnn", count)
-        elif mode == "diffusion":
+        if mode == "diffusion":
             result = collect(self.diffusion_samples, "diffusion", count)
         else:
             recurrent = collect(self.rnn.sample, "rnn", (count + 1) // 2)
@@ -127,7 +125,7 @@ def create_app(models, dist=ROOT / "dist"):
 
     @app.get("/api/health")
     def health():
-        return jsonify({"models": MODES[1:]})
+        return jsonify({"mode": GENERATION_MODE, "models": ["rnn", "diffusion"]})
 
     @app.post("/api/candidates")
     def candidates():
@@ -135,17 +133,17 @@ def create_app(models, dist=ROOT / "dist"):
         if not isinstance(payload, dict):
             return jsonify(error="Send a JSON object."), 400
         grade, style = payload.get("grade", "any"), payload.get("style", "any")
-        mode = payload.get("model", "hybrid")
+        mode = payload.get("model", GENERATION_MODE)
         name, sequence = payload.get("name", ""), payload.get("sequence", 0)
         count = payload.get("count", 8)
-        if (grade not in ("any", *GRADES) or style not in STYLES or mode not in MODES
+        if (grade not in ("any", *GRADES) or style not in STYLES or mode != GENERATION_MODE
                 or not isinstance(name, str) or len(name) > 64
                 or type(sequence) is not int or not 0 <= sequence < 2 ** 32
                 or type(count) is not int or not 2 <= count <= 12):
             return jsonify(error="Invalid grade, style, model, name, sequence, or candidate count."), 400
         seed_inputs = json.dumps([name, grade, style, sequence], ensure_ascii=True).encode()
         seed = int.from_bytes(hashlib.sha256(seed_inputs).digest()[:8], "big")
-        return jsonify(models.candidates(grade, style, mode, seed, count))
+        return jsonify(models.candidates(grade, style, GENERATION_MODE, seed, count))
 
     return app
 

@@ -120,3 +120,33 @@ test('one generated variant per selectable grade has low starts and a beta plan'
     assert.ok(route.checksPerformed >= 1 && route.checksPerformed <= 8);
   }
 });
+
+test('opt-in beta can skip an unreachable intermediary while preserving a required crux', () => {
+  const specs = [
+    ['s', 5, 0, 30], ['lf', 8, -10, 7], ['rf', 8, 10, 7],
+    ['crux', 6, -8, 44], ['decoy', 6, 67, 132], ['f', 7, 3, 61],
+  ];
+  const placements = new Map(specs.map(([id, , x, y]) => [id, { id, x, y }]));
+  const route = { holds: specs.map(([id, role]) => ({ id, role })) };
+  const options = { beamWidth: 14, maxExpanded: 160 };
+  assert.equal(Planner.plan(route, placements, options).ok, false);
+  const optional = Planner.plan(route, placements, { ...options, allowSkipping: true, requiredHandIds: ['crux'] });
+  assert.ok(optional.ok, optional.reason);
+  assert.deepEqual(optional.skippedHandholds, ['decoy']);
+  assert.deepEqual([optional.finalContacts.leftHand, optional.finalContacts.rightHand], ['f', 'f']);
+});
+
+
+test('asynchronous planning yields progress and respects cancellation between slices', async () => {
+  const { data, placements } = loadData();
+  const controller = new AbortController();
+  const problem = { holds: data.generated[0].holds.map(([id,role]) => ({id,role})) };
+  let progress = 0;
+  const stopped = await Planner.planAsync(problem,placements,{
+    signal:controller.signal,
+    onProgress(expanded) { progress=expanded; controller.abort(); },
+  });
+  assert.ok(progress > 0);
+  assert.equal(stopped.ok,false);
+  assert.match(stopped.reason,/cancelled/);
+});

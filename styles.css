@@ -264,11 +264,71 @@ h1 em { color: var(--lime); font-style: normal; }
 .analysis-markers { display:grid; gap:5px; padding:0 5px; }
 .analysis-lane { display:grid; grid-template-columns:5.5rem minmax(0,1fr); gap:8px; align-items:center; }
 .analysis-lane > span { color:#b3c0ba; font-size:12px; }
-.analysis-track { height:12px; background:#233334; position:relative; border-radius:3px; }
-.analysis-tick { position:absolute; top:0; width:10px; height:12px; border:0; padding:0; border-radius:3px; cursor:pointer; transform:translateX(-50%); background:var(--marker-color); }
+.analysis-track { height:17px; background:#233334; position:relative; border-radius:3px; }
+.analysis-tick { position:absolute; top:0; width:10px; height:17px; border:0; padding:0; border-radius:3px; cursor:pointer; transform:translateX(-50%); background:var(--marker-color); }
 .analysis-contact-tick { min-width:3px; transform:none; border:1px solid var(--marker-color); background:transparent; }
 .analysis-contact-tick.manual { background:var(--marker-color); }
 .analysis-tick:focus-visible { outline:2px solid #fff; z-index:2; }
 #analysis-force-trace { width:100%; height:52px; background:#1d3031; margin-top:6px; }
 .analysis-decoder { position:fixed; width:2px; height:2px; opacity:.01; left:0; bottom:0; pointer-events:none; }
 @media (max-width: 650px) { .home-options, .analysis-grid { grid-template-columns:1fr; } }
+
+/* Climb analysis workflow and the linked move review. */
+.analysis-workflow {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px; padding: 0; margin: 0 0 14px; list-style: none;
+}
+.analysis-workflow li {
+  min-height: 37px; display: grid; align-content: center; padding: 7px 10px;
+  border: 1px solid #37494a; border-radius: 6px; color: #b2c0b9; font: 500 12px var(--display);
+}
+.analysis-workflow li.done { border-color: #4d6057; color: var(--text); }
+.analysis-workflow li[aria-current="step"] { border-color: #bbeb71; color: #d8fc9f; background: #253730; }
+.analysis-setup { padding: 13px 14px; border: 1px solid #37494a; border-radius: 10px; background: #182426; }
+.analysis-board-label { align-self: center; color: #b6c7bf; font: 500 12px var(--mono); }
+#analysis-view :is(button,input,select,summary,canvas[tabindex="0"]):focus-visible { outline: 2px solid #d8fc9f; outline-offset: 3px; }
+.analysis-review-header { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+.analysis-review-header h2, .analysis-review-header p { margin: 0; }
+.analysis-move-workspace { display: grid; grid-template-columns: minmax(166px, .85fr) minmax(0, 1.6fr); gap: 15px; margin-top: 13px; }
+.analysis-move-list {
+  list-style: none; display: grid; align-content: start; gap: 4px; padding: 4px; margin: 0;
+  max-height: 233px; overflow: auto; overscroll-behavior: contain; scrollbar-color: #5b736e #131e20;
+}
+.analysis-move-button {
+  min-height: 39px; display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 11px; border: 1px solid #384d4a; border-radius: 6px; background: #1a292c;
+  color: #dfeae3; text-align: left; cursor: pointer;
+}
+.analysis-move-button:hover { background: #213438; }
+.analysis-move-button[aria-current="true"] { border-color: #c6f36a; background: #293b34; }
+.analysis-move-button span { flex: 0 0 5em; color: #bdccc4; font: 500 11px var(--mono); }
+.analysis-move-button strong { font: 600 13px var(--display); }
+.analysis-move-detail { border-left: 1px solid #37494a; padding: 4px 0 4px 15px; }
+.analysis-move-caption { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px 12px; }
+.analysis-move-caption h3 { margin: 0; font: 600 17px var(--display); }
+.analysis-move-caption small { color: #d7e7c6; }
+#analysis-move-support { margin: 9px 0 0; line-height: 1.45; }
+.analysis-comparison { border-left: 2px dashed #ffc761; padding: 4px 0 4px 9px; margin: 9px 0; color: #ffdc98; line-height: 1.45; }
+.analysis-overlays > summary, .analysis-inspector > summary { cursor: pointer; color: #d9e7df; padding: 6px 2px; font-weight: 600; }
+.analysis-contact-tick.uncertain { border-style: dashed; background: #233334; }
+#analysis-timebar { --review-from: 0%; --review-to: 0%; height: 24px; }
+#analysis-timebar::-webkit-slider-runnable-track {
+  background: linear-gradient(to right,#293d3d var(--review-from),#657d41 var(--review-from),#657d41 var(--review-to),#293d3d var(--review-to));
+  border-radius: 5px;
+}
+#analysis-timebar::-moz-range-track {
+  background: linear-gradient(to right,#293d3d var(--review-from),#657d41 var(--review-from),#657d41 var(--review-to),#293d3d var(--review-to));
+  border-radius: 5px;
+}
+@media (max-width: 680px) {
+  .analysis-workflow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #analysis-workspace > .analysis-grid:first-child { display: contents; }
+  .analysis-video-card { order: 1; }
+  .analysis-time-card { order: 2; }
+  .analysis-review { order: 3; }
+  .analysis-spatial-card { order: 4; }
+  #analysis-workspace > .analysis-grid:last-child { order: 5; }
+  .analysis-move-workspace { grid-template-columns: 1fr; gap: 8px; }
+  .analysis-move-list { max-height: 142px; }
+  .analysis-move-detail { border-left: 0; border-top: 1px solid #37494a; padding: 11px 0 0; }
+}

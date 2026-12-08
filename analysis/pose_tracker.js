@@ -4,12 +4,16 @@
   const modelAssetPath = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
   const scriptURL = document.currentScript?.src;
   async function landmarker() {
-    const { FilesetResolver, PoseLandmarker } = await import(packageRoot + '/vision_bundle.mjs');
-    const files = await FilesetResolver.forVisionTasks(packageRoot + '/wasm');
-    return PoseLandmarker.createFromOptions(files,{
-      baseOptions:{ modelAssetPath, delegate:'CPU' }, runningMode:'VIDEO', numPoses:1,
-      minPoseDetectionConfidence:.42, minPosePresenceConfidence:.42, minTrackingConfidence:.45,
-    });
+    try {
+      const { FilesetResolver, PoseLandmarker } = await import(packageRoot + '/vision_bundle.mjs');
+      const files = await FilesetResolver.forVisionTasks(packageRoot + '/wasm');
+      return await PoseLandmarker.createFromOptions(files,{
+        baseOptions:{ modelAssetPath, delegate:'CPU' }, runningMode:'VIDEO', numPoses:1,
+        minPoseDetectionConfidence:.42, minPosePresenceConfidence:.42, minTrackingConfidence:.45,
+      });
+    } catch (error) {
+      throw new Error('The pose tracker could not load. Check your internet connection and retry, or open a saved review.',{cause:error});
+    }
   }
   function read(model, image, t) {
     const { landmarks, worldLandmarks } = model.detectForVideo(image,t*1000);

@@ -7,6 +7,7 @@
   if (!root.ClimbGenHoldSpectrum && typeof require === 'function') require('./hold_spectrum');
   if (!root.CLIMBGEN_SETTING_DATA && typeof require === 'function') require('./data/tb2-setting-data');
   const settingData = root.CLIMBGEN_SETTING_DATA;
+  const learnedPool = root.CLIMBGEN_TRANSFORMER_POOL;
   const roles = { start: 5, hand: 6, finish: 7, foot: 8 };
   const signature = (holds) => holds.map(([id, role]) => `${id}r${role}`).sort().join('|');
   function hash(value) {
@@ -117,14 +118,50 @@
     }
     return [first, ...points(roles.hand).sort((a,b) => a.y - b.y || a.x - b.x), ...points(roles.finish)];
   }
-  function betaFit(holds, placements, plan, phrase) {
-    const steps = plan.steps || [];
+  function handAdvances(steps) {
     const reached = new Set();
-    const advances = steps.filter(step => {
+    return steps.filter(step => {
       if (!step.limb?.endsWith('Hand') || ![roles.hand, roles.finish].includes(step.role) || reached.has(String(step.id))) return false;
       reached.add(String(step.id));
       return true;
     });
+  }
+  function forerun(holds, placements, plan, style, grade) {
+    const steps = plan.steps || [];
+    const advances = handAdvances(steps);
+    const effort = step => {
+      const tier = placements.get(String(step.id))?.difficulty?.handTier ?? 1;
+      return .48 * clamp01((step.movementDistance ?? 0) / 45) + .26 * tier / 3
+        + .17 * clamp01((step.releaseSupportDistance ?? 0) / 18)
+        + .09 * clamp01((step.diagnostics?.handGripCost ?? 0) / 2);
+    };
+    const efforts = advances.map(effort);
+    const peak = Math.max(0, ...efforts);
+    const cruxIndex = efforts.indexOf(peak);
+    const crux = advances[cruxIndex];
+    const entrance = efforts[0] ?? 0, exit = efforts.at(-1) ?? 0;
+    // An approachable entrance and readable finish leave room for the middle
+    // to carry the theme. Sustained problems keep their effort more even.
+    const arc = style === 'sustained' ? lengthConsistency(efforts)
+      : clamp01((peak - entrance + .04) / .25) * .55 + clamp01((peak - exit + .04) / .25) * .45;
+    const finishTier = placements.get(String(advances.at(-1)?.id))?.difficulty?.handTier;
+    const finish = clamp01(1 - .55 * exit - .16 * (finishTier ?? 1));
+    const surplus = Math.max(0, steps.length - advances.length - 1);
+    const economy = clamp01(1 - Math.max(0, surplus - advances.length + 1) / Math.max(1, advances.length + 1));
+    const release = advances.map(step => clamp01((step.releaseSupportDistance ?? 0) / 22));
+    const control = 1 - mean(release);
+    const footIds = new Set([plan.initialContacts?.leftFoot, plan.initialContacts?.rightFoot].map(String));
+    for (const step of steps) if (step.limb?.endsWith('Foot')) footIds.add(String(step.id));
+    const feet = holds.filter(([, role]) => role === roles.foot);
+    const footUse = feet.length ? feet.filter(([id]) => footIds.has(String(id))).length / feet.length : 0;
+    const limit = .52 + Number(grade.slice(1)) * .025 + (style === 'dynamic' ? .07 : 0);
+    const overload = clamp01((peak - limit) / .22);
+    const score = advances.length ? .58 * arc + .48 * finish + .34 * economy + .48 * control + .22 * footUse - .75 * overload : 0;
+    return { score, arc, finish, economy, control, footUse, overload, cruxId: crux?.id, footIds };
+  }
+  function betaFit(holds, placements, plan, phrase) {
+    const steps = plan.steps || [];
+    const advances = handAdvances(steps);
     const lengths = advances.map(step => step.movementDistance).filter(Number.isFinite);
     if (phrase === 'power sequence') {
       const secondReach = [...lengths].sort((a, b) => b - a)[1] ?? 0;
@@ -136,6 +173,17 @@
         return step.movementDistance * (1 + .14 * (tier ?? 1)) + (step.releaseSupportDistance ?? 0) * .16;
       });
       return clamp01((advances.length - 3) / 3) * (.35 + .65 * lengthConsistency(effort));
+    }
+    if (phrase === 'rising traverse') {
+      const line = handLine(holds, placements, plan);
+      let best = 0;
+      for (let i = 2; i < line.length; i++) {
+        const a = line[i - 2], b = line[i - 1], c = line[i];
+        if ((b.x - a.x) * (c.x - b.x) <= 0) continue;
+        const width = Math.abs(c.x - a.x), rise = Math.max(0, c.y - a.y);
+        best = Math.max(best, clamp01((width - 15) / 22) * (.65 + .35 * clamp01((width + 6 - rise) / 20)));
+      }
+      return best;
     }
     if (phrase === 'cross-through') {
       return Math.max(0, ...advances.filter(step => step.role === roles.hand && step.movementType === 'cross-through')
@@ -199,20 +247,25 @@
     const hands = holds.filter(([, role]) => role === roles.hand).map(([id]) => get(id)).filter(Boolean);
     const finishes = holds.filter(([, role]) => role === roles.finish).map(([id]) => get(id)).filter(Boolean);
     const feet = holds.filter(([, role]) => role === roles.foot).map(([id]) => get(id)).filter(Boolean);
-    if (starts.length < 1 || starts.length > 2 || hands.length < 3 || hands.length > 5 || finishes.length !== 1 || !feet.length) return { ok: false, reason: 'hold roles' };
+    const extended = Boolean(options.variableLength);
+    if (starts.length < 1 || starts.length > 2 || hands.length < (extended ? 1 : 3)
+      || hands.length > (extended ? 10 : 5) || finishes.length !== 1 || !feet.length) return { ok: false, reason: 'hold roles' };
     const allHands = [...starts, ...hands, ...finishes];
     const startY = starts.reduce((n, p) => n + p.y, 0) / starts.length;
     const finishY = finishes[0].y;
     const verticalSpan = Math.max(...allHands.map((p) => p.y)) - Math.min(...allHands.map((p) => p.y));
     const lowMiddleCount = hands.filter((p) => p.y < startY - 10).length;
     const isolatedDistance = Math.max(...hands.map((p) => Math.min(...allHands.filter((q) => q !== p).map((q) => Math.hypot(p.x - q.x, p.y - q.y)))));
-    if (starts.some((p) => p.y > (options.maxStartY ?? 44))) return { ok: false, reason: 'start hold too high' };
+    if (starts.some((p) => p.y > (options.maxStartY ?? (extended ? 48 : 44)))) return { ok: false, reason: 'start hold too high' };
     if (starts.length > 1 && Math.hypot(starts[0].x - starts[1].x, starts[0].y - starts[1].y) > 40) return { ok: false, reason: 'start holds too far apart' };
     if (finishY - startY < (options.minFinishProgress ?? 24)) return { ok: false, reason: 'finish below route progress' };
-    if (verticalSpan < (options.minVerticalSpan ?? 48)) return { ok: false, reason: 'route too compressed vertically' };
-    if (lowMiddleCount > 1) return { ok: false, reason: 'too many hands below the start' };
-    if (isolatedDistance > (options.maxHoldGap ?? 36)) return { ok: false, reason: 'isolated hand hold' };
-    if (!hasProgressingHandSequence(starts, hands, finishes[0], options.maxReach ?? 36)) return { ok: false, reason: 'no upward hand sequence' };
+    if (verticalSpan < (options.minVerticalSpan ?? (extended ? 30 : 48))) return { ok: false, reason: 'route too compressed vertically' };
+    if (!extended && lowMiddleCount > 1) return { ok: false, reason: 'too many hands below the start' };
+    if (!extended && isolatedDistance > (options.maxHoldGap ?? 36)) return { ok: false, reason: 'isolated hand hold' };
+    if (extended && !feet.some(p => p.y <= Math.max(...starts.map(start => start.y)) - 6
+      && starts.some(start => distance(start, p) <= 43))) return { ok: false, reason: 'no foothold for the start' };
+    const allowedSkips = extended && hands.length > 1 ? Math.min(2, Math.max(1, Math.floor(hands.length / 3))) : 0;
+    if (!hasProgressingHandSequence(starts, hands, finishes[0], options.maxReach ?? (extended ? 42 : 36), allowedSkips)) return { ok: false, reason: 'no upward hand sequence' };
     return { ok: true, features: { finishProgress: finishY - startY, verticalSpan, lowMiddleCount, isolatedDistance } };
   }
   function compactDynoHolds(holds, placements) {
@@ -253,12 +306,14 @@
     choose(0, []);
     return best?.candidate || null;
   }
-  function hasProgressingHandSequence(starts, hands, finish, maxReach) {
+  function hasProgressingHandSequence(starts, hands, finish, maxReach, allowedSkips) {
     const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
     const initialStartY = starts.reduce((n, p) => n + p.y, 0) / starts.length;
     const memo = new Set();
     function visit(left, right, remaining, lastY) {
-      if (!remaining.length) return Math.min(distance(left, finish), distance(right, finish)) <= maxReach && finish.y >= initialStartY + 20 && finish.y >= lastY - 20;
+      if (remaining.length <= allowedSkips && Math.min(distance(left, finish), distance(right, finish)) <= maxReach
+        && finish.y >= initialStartY + 20 && finish.y >= lastY - 20) return true;
+      if (memo.size >= 450) return true; // Let the full planner decide a search that outgrows the cheap filter.
       const key = `${left.id},${right.id}|${remaining.map((p) => p.id).sort().join(',')}|${Math.round(lastY / 8)}`;
       if (memo.has(key)) return false;
       memo.add(key);
@@ -276,11 +331,22 @@
   }
   function create(data, options = {}) {
     root.ClimbGenHoldSpectrum?.apply(data.placements);
-    const placements = new Map(data.placements.map((p) => [String(p.id), p]));
+    const placements = options.placements ?? new Map(data.placements.map((p) => [String(p.id), p]));
     const coordinates = new Map(data.placements.map(p => [`${p.x},${p.y}`, p.id]));
     const mirror = new Map(data.placements.map(p => [String(p.id), coordinates.get(`${-p.x},${p.y}`)]));
     const corpus = data.layout_id === 10 ? settingData : null;
     const fingerprints = new Set();
+    const nearBits = learnedPool?.layoutId === data.layout_id && learnedPool?.nearIndex
+      ? Uint8Array.from(atob(learnedPool.nearIndex), c => c.charCodeAt(0)) : null;
+    function inCommunitySubset(key) {
+      if (!nearBits?.length) return false;
+      const start = hash(key), stride = hash('near|' + key) | 1, mask = nearBits.length * 8 - 1;
+      for (let i = 0; i < 4; i++) {
+        const index = (start + i * stride) & mask;
+        if (!(nearBits[index >> 3] & (1 << (index & 7)))) return false;
+      }
+      return true;
+    }
     if (corpus?.handSignatures) {
       const bytes = Uint8Array.from(atob(corpus.handSignatures), c => c.charCodeAt(0));
       const view = new DataView(bytes.buffer);
@@ -311,16 +377,24 @@
     const grades = [...routesByGrade.keys()].filter((grade) => /^V(?:[0-9]|10|11)$/.test(grade) && routesByGrade.get(grade).length).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
     if (!grades.length) throw new Error('No quality-checked TB2 community templates are available');
     for (const grade of grades) routesByGrade.get(grade).sort((a, b) => Number(b.quality || 0) - Number(a.quality || 0) || Number(b.ascents || 0) - Number(a.ascents || 0));
-    const sourceHands = new Set(), sourceSubsets = new Set();
-    for (const route of [...communityRoutes, ...(data.generated || [])]) {
-      if (!Array.isArray(route.holds)) continue;
-      sourceHands.add(handSignature(route.holds, mirror));
-      const handCount = route.holds.filter(([, role]) => role !== roles.foot).length;
-      // Generated routes can use at most eight handholds. Only index
-      // templates close enough in size for a single edit to matter.
-      if (handCount <= 9) {
-        for (const subset of oneHandRemoved(route.holds, mirror)) sourceSubsets.add(subset);
+    const communityHands = new Set(), communitySubsets = new Set(), seedHands = new Set(), seedSubsets = new Set();
+    function indexRoutes(routes, hands, subsets) {
+      for (const route of routes) {
+        if (!Array.isArray(route.holds)) continue;
+        hands.add(handSignature(route.holds, mirror));
+        if (route.holds.filter(([, role]) => role !== roles.foot).length <= 14) {
+          for (const subset of oneHandRemoved(route.holds, mirror)) subsets.add(subset);
+        }
       }
+    }
+    indexRoutes(communityRoutes, communityHands, communitySubsets);
+    indexRoutes(data.generated || [], seedHands, seedSubsets);
+    function novel(holds, key, excludeSeeds = false) {
+      if (fingerprints.has(hash(key)) || communityHands.has(key) || communitySubsets.has(key) || inCommunitySubset(key) || seenHands.has(key)) return false;
+      if (excludeSeeds && (seedHands.has(key) || seedSubsets.has(key))) return false;
+      return oneHandRemoved(holds, mirror).every(subset =>
+        !communityHands.has(subset) && !communitySubsets.has(subset) && !fingerprints.has(hash(subset))
+        && !inCommunitySubset(subset) && (!excludeSeeds || (!seedHands.has(subset) && !seedSubsets.has(subset))));
     }
     const holdPools = new Map([...frequencyByGrade].map(([grade, frequencies]) => [grade,
       Object.fromEntries(Object.entries(frequencies).map(([role, counts]) => [
@@ -419,8 +493,17 @@
       });
       if (!reaches.length) return 0;
       const lengths = reaches.map(step => step.movementDistance).sort((a, b) => b - a);
-      if (style === 'dynamic') return .65 * clamp01((lengths[0] - 23) / 24)
-        + .35 * clamp01((lengths[0] - mean(lengths.slice(1))) / 25);
+      if (style === 'dynamic') {
+        const crux = reaches.findIndex(step => step.movementDistance === lengths[0]);
+        const catchTier = placements.get(String(reaches[crux].id))?.difficulty?.handTier ?? 1;
+        const setup = reaches[crux - 1]?.movementDistance ?? lengths[0];
+        const exit = reaches[crux + 1]?.movementDistance ?? lengths[0];
+        const demand = reaches[crux].dynamicDemand ?? 0;
+        const control = clamp01(1 - (reaches[crux].pullTransition ?? 0));
+        return .24 * clamp01((lengths[0] - 23) / 24) + .20 * clamp01((lengths[0] - (lengths[1] ?? lengths[0])) / 20)
+          + .15 * clamp01((lengths[0] - Math.max(setup, exit)) / 20)
+          + .28 * clamp01(demand / .60) + .13 * (1 - catchTier / 3) * control;
+      }
       return .65 * mean(lengths.map(length => clamp01((54 - length) / 35)))
         + .35 * mean(reaches.map(step => clamp01(1 - (step.releaseSupportDistance ?? 12) / 30)));
     }
@@ -438,12 +521,19 @@
     function middleHolds(holds) {
       return holds.filter(([, role]) => role === roles.hand).map(([id]) => id);
     }
+    function recentOverlap(holds) {
+      const middle = middleHolds(holds).map(String);
+      const reflected = middle.map(id => String(mirror.get(id) ?? id));
+      return Math.max(0, ...recentRoutes.map(({ hands }) => Math.max(
+        middle.filter(id => hands.has(id)).length, reflected.filter(id => hands.has(id)).length,
+      ) / Math.max(1, middle.length)));
+    }
     function remember(route) {
-      recentRoutes.push({ intent: route.source.movementIntent, hands: new Set(middleHolds(route.holds)) });
+      recentRoutes.push({ intent: route.source.movementIntent, hands: new Set(middleHolds(route.holds).map(String)) });
       if (recentRoutes.length > 8) recentRoutes.shift();
     }
     function generate({ grade = 'any', name = '', sequence = 0, style = 'any', movementIntent } = {},
-      { composeLine = true, rememberResult = true } = {}) {
+      { composeLine = true, rememberResult = true, seedKind, reserve = true } = {}) {
       const seed = hash(`${salt}|${name}|${grade}|${style}|${sequence}`);
       const rng = randomFrom(seed);
       const chosenGrade = grade === 'any' ? grades[Math.floor(rng() * grades.length)] : grade;
@@ -456,14 +546,10 @@
       const rankedSignatures = new Set();
       function rank(holds, source, changed, line) {
         const key = handSignature(holds, mirror);
-        if (fingerprints.has(hash(key)) || sourceHands.has(key) || seenHands.has(key) || rankedSignatures.has(key)
-          || !assess(holds, placements).ok) return;
-        if (sourceSubsets.has(key) || oneHandRemoved(holds, mirror).some(subset =>
-          sourceSubsets.has(subset) || sourceHands.has(subset))) return;
+        if (rankedSignatures.has(key) || !novel(holds, key, true) || !assess(holds, placements).ok) return;
         rankedSignatures.add(key);
         const evaluation = evaluator?.score(holds, placements, chosenGrade) || null;
-        const middle = middleHolds(holds);
-        const repeat = Math.max(0, ...recentRoutes.map(({ hands }) => middle.filter(id => hands.has(id)).length / middle.length));
+        const repeat = recentOverlap(holds);
         const intent = movementFit(line ?? handLine(holds, placements), phrase);
         const setterScore = (evaluation?.rankScore ?? 0) + 1.1 * intent - .85 * repeat;
         ranked.push({ holds, grade: chosenGrade, source, changed, signature: signature(holds), generatedOnDemand: true,
@@ -481,9 +567,11 @@
       const communityTemplates = community.slice(0, Math.max(30, Math.ceil(community.length * 0.75)));
       const modelTemplates = templates.filter((r) => r.templateKind === 'ddpm');
       for (let attempt = 0; ranked.length < rankAttempts && attempt < (options.attempts ?? 900); attempt++) {
-        const useModelSeed = modelTemplates.length > 0 && (communityTemplates.length === 0 || rng() < (options.diffusionSeedRate ?? 0.7));
+        const useModelSeed = seedKind === 'diffusion' || (!seedKind && modelTemplates.length > 0
+          && (communityTemplates.length === 0 || rng() < (options.diffusionSeedRate ?? 0.7)));
         const seedPool = useModelSeed ? modelTemplates : communityTemplates;
         const template = weightedPick(seedPool, (r) => (Number(r.quality || 2.4) + 0.25) ** 2 * Math.log2(Number(r.ascents || 3) + 2), rng);
+        if (!template) break;
         const holds = template.holds.map(([id, role]) => [Number(id), Number(role)]);
         const mutable = holds.map((pair, index) => ({ pair, index })).filter(({ pair }) => pair[1] === roles.hand || pair[1] === roles.foot);
         if (!mutable.length) continue;
@@ -537,12 +625,64 @@
       if (ranked.length) {
         ranked.sort((a, b) => b.setterScore - a.setterScore);
         const chosen = ranked[0];
-        seen.add(chosen.signature);
-        seenHands.add(handSignature(chosen.holds, mirror));
+        if (reserve) {
+          seen.add(chosen.signature);
+          seenHands.add(handSignature(chosen.holds, mirror));
+        }
         if (rememberResult) remember(chosen);
         return chosen;
       }
-      throw new Error(`Could not find a new quality-checked ${chosenGrade} variant after ${options.attempts ?? 900} attempts. Generate again.`);
+      throw Object.assign(new Error(`Could not find a new quality-checked ${chosenGrade} variant.`), { code: 'NO_CANDIDATE' });
+    }
+    function footRefinement(candidate) {
+      const { betaPlan, setting, holds, grade } = candidate;
+      const { style } = candidate.source;
+      if (style !== 'footwork' && style !== 'compression' && style !== 'static') return null;
+      const cruxIndex = betaPlan.steps.findIndex(step => step.limb?.endsWith('Hand') && step.id === setting.cruxId);
+      if (cruxIndex < 0) return null;
+      const crux = betaPlan.steps[cruxIndex];
+      const stance = betaPlan.steps[cruxIndex - 1]?.contacts ?? betaPlan.initialContacts;
+      const used = new Set(holds.map(([id]) => String(id)));
+      const replaceIndex = holds.findIndex(([id, role]) => role === roles.foot && !setting.footIds.has(String(id)));
+      if (replaceIndex < 0 || !stance || !crux.pose?.torso) return null;
+      const left = placements.get(String(stance.leftHand)), right = placements.get(String(stance.rightHand));
+      const target = placements.get(String(crux.id)), hip = crux.pose.torso;
+      if (!left || !right || !target) return null;
+      const base = { x: (left.x + right.x) / 2, y: (left.y + right.y) / 2 };
+      const targetFoot = { x: .55 * base.x + .45 * target.x, y: Math.min(hip.y - 4, base.y - 15) };
+      const options = holdPools.get(grade)?.[roles.foot] ?? [];
+      const replacement = options.filter(({ point }) => !used.has(String(point.id))
+        && point.y >= base.y - 32 && point.y <= base.y - 9 && distance(point, targetFoot) <= 16)
+        .map(({ point, count }) => {
+          const approach = root.ClimbGenHoldSpectrum?.footDifficulty(point, hip);
+          return { point, cost: distance(point, targetFoot) + 3 * (approach?.cost ?? 0) - Math.log1p(count) };
+        }).sort((a, b) => a.cost - b.cost)[0];
+      return replacement ? holds.map((hold, i) => i === replaceIndex ? [replacement.point.id, roles.foot] : hold) : null;
+    }
+    function exportedCandidates(grade, style) {
+      if (options.useExported === false || learnedPool?.layoutId !== data.layout_id || learnedPool?.angle !== data.angle) return [];
+      const routeGroups = learnedPool.routes?.[grade];
+      const fromTransformer = (routeGroups?.[style] || []).map(holds => ({ holds, model: 'transformer', ordered: true }));
+      const fromDiffusion = (data.generated || []).filter(row =>
+        row.generator === 'grade-conditional-ddpm' && row.source?.grade === grade).flatMap(row => {
+        const holds = style === 'dynamic' ? compactDynoHolds(row.holds, placements) : row.holds;
+        return holds ? [{ holds, model: 'diffusion' }] : [];
+      });
+      if (learnedPool.policy === 'diffusion') return fromDiffusion;
+      if (learnedPool.policy === 'mixed') return [...fromTransformer, ...fromDiffusion];
+      if (learnedPool.policy === 'template') return [];
+      return fromTransformer;
+    }
+    function orderedLine(holds) {
+      const starts = holds.filter(([, role]) => role === roles.start).map(([id]) => placements.get(String(id)));
+      return [{ x: mean(starts.map(p => p.x)), y: mean(starts.map(p => p.y)) },
+        ...holds.filter(([, role]) => role === roles.hand || role === roles.finish).map(([id]) => placements.get(String(id)))];
+    }
+    function handOverlap(a, b) {
+      const other = new Set(middleHolds(b).map(String));
+      const ids = middleHolds(a).map(String);
+      return Math.max(ids.filter(id => other.has(id)).length, ids.filter(id => other.has(String(mirror.get(id)))).length)
+        / Math.max(1, Math.min(ids.length, other.size));
     }
     async function generatePlayable(request, validate, config = {}) {
       const checks = config.maxChecks ?? 6;
@@ -552,71 +692,114 @@
       const grade = !request.grade || request.grade === 'any' ? grades[Math.floor(rng() * grades.length)] : request.grade;
       const modelSignatures = new Set();
       const modelCandidates = [];
-      for (const record of config.modelCandidates || []) {
-        if (!['rnn', 'diffusion'].includes(record.model) || !Array.isArray(record.holds)) continue;
+      for (const record of config.modelCandidates ?? exportedCandidates(grade, style)) {
+        if (!['rnn', 'diffusion', 'transformer', 'template'].includes(record.model) || !Array.isArray(record.holds)) continue;
         const holds = record.holds;
         if (holds.some(pair => !Array.isArray(pair) || pair.length !== 2
           || !placements.has(String(pair[0])) || !Object.values(roles).includes(pair[1]))
-          || new Set(holds.map(([id]) => String(id))).size !== holds.length || !assess(holds, placements).ok) continue;
+          || new Set(holds.map(([id]) => String(id))).size !== holds.length
+          || !assess(holds, placements, { variableLength: record.model === 'transformer' }).ok) continue;
         if (style === 'dynamic' && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
         const key = handSignature(holds, mirror);
-        if (fingerprints.has(hash(key)) || sourceHands.has(key) || seenHands.has(key) || modelSignatures.has(key)
-          || sourceSubsets.has(key) || oneHandRemoved(holds, mirror).some(subset =>
-            sourceSubsets.has(subset) || sourceHands.has(subset))) continue;
+        if (modelSignatures.has(key) || !novel(holds, key)) continue;
         modelSignatures.add(key);
         modelCandidates.push({
           holds, grade, signature: signature(holds), generatedOnDemand: true,
           evaluation: evaluator?.score(holds, placements, grade) || null,
           source: { grade, style, movementIntent, gradeConditioned: true, templateKind: record.model, model: record.model },
+          preview: movementFit(record.ordered ? orderedLine(holds) : handLine(holds, placements), movementIntent) - .8 * recentOverlap(holds),
         });
       }
-      const modelChecks = modelCandidates.slice(0, checks);
+      const previewScore = c => (c.evaluation?.rankScore ?? 0) + .75 * c.preview;
+      const modelChecks = [];
+      for (const candidate of modelCandidates) candidate.shortlistScore = previewScore(candidate) + .1 * rng();
+      while (modelCandidates.length && modelChecks.length < checks) {
+        modelCandidates.sort((a, b) => b.shortlistScore - a.shortlistScore);
+        const next = modelCandidates.shift();
+        modelChecks.push(next);
+        for (const candidate of modelCandidates) candidate.shortlistScore -= .30 * handOverlap(candidate.holds, next.holds);
+      }
       const localChecks = config.requireModel ? 0 : checks;
+      const playableScore = r => (r.evaluation?.rankScore ?? 0) + r.selectionScore
+        + (r.styleMatched ? .55 : 0) - .8 * recentOverlap(r.holds);
+      async function check(candidate, attempt) {
+        let betaPlan;
+        try {
+          betaPlan = await validate(candidate, attempt);
+        } catch (error) {
+          if (error?.name === 'AbortError') throw error;
+          config.onCandidateError?.(error);
+          return null;
+        }
+        if (!betaPlan?.ok) return null;
+        const betas = betaPlan.alternatives?.length ? betaPlan.alternatives : [betaPlan];
+        const ranked = betas.map(plan => {
+          const actualFit = betaFit(candidate.holds, placements, plan, movementIntent);
+          let motion;
+          try { motion = config.assessMotion?.(plan) ?? null; }
+          catch (error) {
+            if (error?.name === 'AbortError') throw error;
+            config.onCandidateError?.(error);
+            return { borrowed: true };
+          }
+          const fit = styleFit(plan, style, actualFit);
+          const crux = usesCrux(plan, candidate.source.cruxHolds);
+          const setting = forerun(candidate.holds, placements, plan, style, grade);
+          const omissions = new Set((plan.skippedHandholds || []).map(String));
+          const activeHolds = omissions.size ? candidate.holds.filter(([id]) => !omissions.has(String(id))) : candidate.holds;
+          const borrowed = omissions.size && !novel(activeHolds, handSignature(activeHolds, mirror));
+          const score = (styles[style]?.intent ? 2.35 * fit : 1.0 * actualFit + 1.55 * fit)
+            + .45 * Number(crux) + .88 * setting.score - .65 * (motion?.cost ?? 0) - .28 * omissions.size;
+          return { plan, actualFit, motion, fit, crux, setting, score, borrowed };
+        }).filter(entry => !entry.borrowed).sort((a, b) => b.score - a.score);
+        const selected = ranked[0];
+        if (!selected) return null;
+        return { ...candidate, betaPlan: betaPlan.alternatives ? { ...selected.plan, alternatives: ranked.map(p => p.plan) } : betaPlan,
+          checksPerformed: attempt + 1, movementFit: selected.actualFit, styleMatched: style === 'any' || selected.fit >= (style === 'footwork' ? .3 : .4),
+          styleFit: selected.fit, cruxUsed: selected.crux, motionAssessment: selected.motion, selectionScore: selected.score, setting: selected.setting };
+      }
       let best = null, playableCount = 0;
+      const reviewCount = config.styleCandidates ?? 3;
       for (let attempt = 0; attempt < modelChecks.length + localChecks; attempt++) {
         const live = attempt < modelChecks.length;
-        if (attempt === modelChecks.length && best) break;
+        const closeGrade = !best?.evaluation || Math.abs(best.evaluation.expectedGrade - Number(grade.slice(1))) <= 1.35;
+        if (attempt === modelChecks.length && best?.styleMatched && closeGrade) break;
+        if (!live && modelChecks.length > 0 && best && attempt >= modelChecks.length + 2) break;
         const localAttempt = attempt - modelChecks.length;
-        const candidate = live ? modelChecks[attempt] : generate({
-          ...request, grade, movementIntent, sequence: Number(request.sequence || 0) * checks + localAttempt,
-        }, { composeLine: localAttempt < Math.ceil(checks * .7), rememberResult: false });
-        config.onProgress?.(attempt + 1, modelChecks.length + localChecks);
-        let betaPlan = await validate(candidate, attempt);
-        if (betaPlan?.ok) {
-          const betas = betaPlan.alternatives?.length ? betaPlan.alternatives : [betaPlan];
-          const ranked = betas.map(plan => {
-            const actualFit = betaFit(candidate.holds, placements, plan, movementIntent);
-            const motion = config.assessMotion?.(plan) ?? null;
-            const fit = styleFit(plan, style, actualFit);
-            const crux = usesCrux(plan, candidate.source.cruxHolds);
-            return { plan, actualFit, motion, fit, crux, score: 1.5 * actualFit + fit + .45 * Number(crux) - .65 * (motion?.cost ?? 0) };
-          }).sort((a, b) => b.score - a.score);
-          const selected = ranked[0];
-          if (betaPlan.alternatives) betaPlan = { ...selected.plan, alternatives: ranked.map(p => p.plan) };
-          const styleMatched = style === 'any' || selected.fit >= (style === 'footwork' ? .3 : .4);
-          const result = { ...candidate, betaPlan, checksPerformed: attempt + 1, movementFit: selected.actualFit, styleMatched,
-            styleFit: selected.fit, cruxUsed: selected.crux, motionAssessment: selected.motion, selectionScore: selected.score };
-          playableCount++;
-          const playableScore = r => (r.evaluation?.rankScore ?? 0) + r.selectionScore
-            + (r.source.templateKind === 'composed' ? .3 : 0) + (r.styleMatched ? .9 : 0);
-          if (!best || playableScore(result) > playableScore(best)) best = result;
-          if (selected.actualFit >= .8 && selected.crux && style === 'any' && (selected.motion?.cost ?? 0) < .2) break;
-          const reviewCount = config.styleCandidates ?? 3;
-          if (playableCount >= reviewCount && best.styleMatched && (best.movementFit >= .52 || playableCount > reviewCount)) break;
-          if (!styles[style]?.intent && playableCount > reviewCount) break;
+        let candidate = modelChecks[attempt];
+        if (!live) {
+          try {
+            candidate = generate({ ...request, grade, movementIntent, sequence: Number(request.sequence || 0) * checks + localAttempt },
+              { composeLine: localAttempt < Math.ceil(checks * .7), rememberResult: false });
+          } catch (error) {
+            if (error?.code !== 'NO_CANDIDATE') throw error;
+            continue;
+          }
         }
+        config.onProgress?.(attempt + 1, live ? modelChecks.length : modelChecks.length + localChecks);
+        const result = await check(candidate, attempt);
+        if (!result) continue;
+        playableCount++;
+        if (!best || playableScore(result) > playableScore(best)) best = result;
+        if (playableCount >= reviewCount && best.styleMatched && (best.styleFit >= .68 || (style === 'any' && best.movementFit >= .65))) break;
+      }
+      const refinedHolds = best && config.refineFeet && footRefinement(best);
+      if (refinedHolds) {
+        config.onRefine?.();
+        const refined = await check({ ...best, holds: refinedHolds, signature: signature(refinedHolds),
+          evaluation: evaluator?.score(refinedHolds, placements, grade) || null }, best.checksPerformed);
+        if (refined && playableScore(refined) > playableScore(best) + .08) best = refined;
       }
       if (best) {
-        if (best.source.model) {
-          seen.add(best.signature);
-          seenHands.add(handSignature(best.holds, mirror));
-        }
+        seen.add(best.signature);
+        seenHands.add(handSignature(best.holds, mirror));
         remember(best);
         return best;
       }
-      throw new Error(`Could not find a beta-plannable variant after ${checks} quality-checked attempts. Generate again.`);
+      throw Object.assign(new Error(`Could not find a beta-plannable variant after ${checks} quality-checked attempts. Generate again.`),
+        { code: 'NO_PLAYABLE_CLIMB' });
     }
-    return { generate, generatePlayable, grades, countGenerated: () => seen.size, assess: (holds) => assess(holds, placements) };
+    return { generate, generatePlayable, grades, countGenerated: () => seen.size, assess: (holds) => assess(holds, placements, { variableLength: true }) };
   }
-  return { create, assess, signature, movementFit, betaFit, handSignature, styles };
+  return { create, assess, signature, movementFit, betaFit, forerun, handSignature, styles };
 });

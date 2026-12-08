@@ -209,8 +209,11 @@
   function contactAt(intervals,t) {
     return intervals.filter(c=>c.start<=t && t<c.end);
   }
+  function reliableContact(contact) {
+    return Boolean(contact && (contact.source === 'manual' || contact.confidence >= .65));
+  }
   function contactsToReview(intervals) {
-    return intervals.filter(c=>c.source==='automatic' && c.confidence<.65);
+    return intervals.filter(c=>c.source==='automatic' && !reliableContact(c));
   }
   function contactStances(intervals,duration) {
     const changes=new Map([[0,[]],[duration,[]]]);
@@ -232,7 +235,7 @@
     }
     return stances.map(({key,...stance})=>stance);
   }
-  const api={limbs,poseKeys,links,confidence,smooth,sample,centerOfMass,motion,motionAt,detectContacts,editContacts,contactAt,contactsToReview,contactStances,clamp,lerp};
+  const api={limbs,poseKeys,links,confidence,smooth,sample,centerOfMass,motion,motionAt,detectContacts,editContacts,contactAt,reliableContact,contactsToReview,contactStances,clamp,lerp};
   root.ClimbGenAnalysisModel=api;
   if (typeof module==='object' && module.exports) module.exports=api;
 })(globalThis);

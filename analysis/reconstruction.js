@@ -81,7 +81,7 @@
     }
     if (motion?.speed==null || !motion.acceleration) return {status:'Motion unclear'};
     if (motion.speed>.15 || Math.hypot(motion.acceleration.x,motion.acceleration.y)>.8) return {status:'Moving too quickly for static forces'};
-    if (active.length<2 || active.some(c=>c.confidence<.53 || !pose.contactLimbIds.includes(c.limb))) {
+    if (active.length<2 || active.some(c=>!M.reliableContact(c) || !pose.contactLimbIds.includes(c.limb))) {
       return {status:'Contact confidence too low'};
     }
     const points={...pose.points};

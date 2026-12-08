@@ -238,3 +238,30 @@ test('review navigation includes uncertain automatic contacts and excludes confi
   const uncertain={limb:'leftHand',id:'30',confidence:.58,source:'automatic'};
   assert.deepEqual(Model.contactsToReview([uncertain,{...uncertain,confidence:.9},{...uncertain,source:'manual'}]),[uncertain]);
 });
+
+test('move review connects a selected reach, its coaching note, and a grounded comparison', () => {
+  const Review = require('../analysis/move_review');
+  const Planner = require('../planner');
+  const coordinates = { s:[-10,36], r:[10,39], l:[-12,8], f:[11,12], n:[-12,54], b:[3,21] };
+  const holds = new Map(Object.entries(coordinates).map(([id,[x,y]]) => [id,{id,x,y}]));
+  const contact = (limb,id,start,end,confidence=.9,source='automatic') => ({limb,id,start,end,confidence,source});
+  const contacts = [contact('leftHand','s',.3,1),contact('leftHand','n',1.15,2.1),
+    contact('rightHand','r',.2,2.2),contact('leftFoot','l',.2,2.2),contact('rightFoot','f',.2,2.2),
+    contact('rightFoot','b',2.3,3),contact('leftHand','r',4.5,5)];
+  const note = {category:'Lateral hip swing',start:.87,end:1.2,confidence:.7};
+  const moments = Review.moments({contacts,events:[note],start:.2,end:5});
+  assert.equal(moments.length,1);
+  const move = moments[0];
+  assert.equal(move.arrival,1.15);
+  assert.deepEqual(move.notes,[note]);
+  assert.ok(move.start>=.2 && move.end>move.arrival);
+  const request = Review.comparisonRequest(move,contacts);
+  assert.equal(request.target,'n');
+  const option = Planner.compareReach(request,holds,{heightCm:175});
+  assert.equal(option.holdId,'b');
+  assert.equal(option.catchContacts.leftHand,'n');
+  assert.equal(option.catchContacts.rightHand,'r');
+  const uncertain=Review.moments({contacts:contacts.map(c=>c.id==='n'?{...c,confidence:.42}:c),start:0,end:5})[0];
+  assert.equal(uncertain.confidence,'uncertain');
+  assert.equal(Review.comparisonRequest(uncertain,contacts),null);
+});

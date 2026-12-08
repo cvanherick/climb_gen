@@ -142,12 +142,59 @@ test('live candidates still pass novelty and beta checks and retain their model 
   ];
   const result = await generator.generatePlayable(request, candidate => {
     checked.push(candidate.source.model);
-    return { ok: candidate.source.model === 'diffusion', steps: [] };
+    if (candidate.source.model === 'rnn') throw new Error('One candidate failed');
+    return { ok: true, steps: [] };
   }, { modelCandidates, requireModel: true, maxChecks: 4 });
-  assert.deepEqual(checked, ['rnn', 'diffusion']);
+  assert.deepEqual(checked.sort(), ['diffusion', 'rnn']);
   assert.equal(result.source.model, 'diffusion');
   assert.equal(result.grade, 'V5');
   await assert.rejects(generator.generatePlayable(request, () => ({ ok: false }), {
     modelCandidates, requireModel: true, maxChecks: 4,
   }), /Could not find a beta-plannable variant/);
+});
+
+test('forerunning rewards a controlled setup and finish and accounts for unused feet', () => {
+  const holds = [[13, 6], [14, 6], [15, 6], [16, 7], [17, 8], [18, 8]];
+  const placements = new Map([['16', { difficulty: { handTier: 0 } }]]);
+  const handSteps = (distances, finalRelease) => distances.map((movementDistance, i) => ({
+    id: 13 + i, role: i < 3 ? 6 : 7, limb: 'rightHand', movementDistance,
+    releaseSupportDistance: i < 3 ? 2 : finalRelease,
+  }));
+  const score = (steps, initialContacts, style = 'static') => Generator.forerun(holds, placements,
+    { steps, initialContacts }, style, 'V4');
+  const controlled = score(handSteps([16, 31, 24, 14], 2), { leftFoot: 17, rightFoot: 18 });
+  const awkward = score(handSteps([16, 24, 17, 42], 18), { leftFoot: 17, rightFoot: 17 });
+  assert.equal(controlled.cruxId, 14);
+  assert.equal(awkward.cruxId, 16);
+  assert.equal(controlled.footUse, 1);
+  assert.equal(awkward.footUse, .5);
+  assert.ok(controlled.arc > awkward.arc);
+  assert.ok(controlled.finish > awkward.finish);
+  assert.ok(controlled.score > awkward.score);
+  assert.ok(score(handSteps([24, 24, 24, 24], 3), {}, 'sustained').arc
+    > score(handSteps([16, 24, 17, 42], 18), {}, 'sustained').arc);
+});
+
+test('the static Transformer pool covers every grade and style at multiple lengths', () => {
+  require('../data/tb2-transformer-pool');
+  const pool = globalThis.CLIMBGEN_TRANSFORMER_POOL;
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-mirror-40.js'), 'utf8'), context);
+  const data = context.window.CLIMBGEN_DATA;
+  const ids = new Set(data.placements.map(hold => hold.id));
+  const lengths = new Set();
+  assert.equal(pool.angle, 40);
+  for (let grade = 0; grade <= 11; grade++) for (const style of Object.keys(Generator.styles)) {
+    const candidates = pool.routes['V'+grade][style];
+    assert.ok(candidates.length >= 10, 'sparse pool for V'+grade+' '+style);
+    for (const holds of candidates) {
+      assert.ok(holds.every(([id,role]) => ids.has(id) && [5,6,7,8].includes(role)));
+      assert.equal(new Set(holds.map(([id])=>id)).size,holds.length);
+      const count=holds.filter(([,role])=>role===6).length;
+      lengths.add(count);
+      if (style==='dynamic') assert.ok(count<=3 && holds.filter(([,role])=>role===8).length<=2);
+    }
+  }
+  assert.ok([...lengths].some(length=>length<3));
+  assert.ok([...lengths].some(length=>length>5));
 });

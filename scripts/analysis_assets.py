@@ -5,6 +5,7 @@ ANALYSIS_SCRIPTS = (
     "session.js",
     "reconstruction.js",
     "feedback_engine.js",
+    "move_review.js",
     "pose_tracker.js",
     "analysis_ui.js",
 )
