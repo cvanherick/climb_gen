@@ -25,6 +25,7 @@ route_evaluator_data_path = ROOT / "data/tb2-route-evaluator.js"
 spectrum_path = ROOT / "data/tb2-hold-spectrum.js"
 spectrum_api_path = ROOT / "hold_spectrum.js"
 profiles_path = ROOT / "data/tb2-hold-profiles.js"
+vectors_data_path = ROOT / "data/tb2-hold-vectors.js"
 hold_geometry_path = ROOT / "data/tb2-hold-geometry.js"
 board_3d_path = ROOT / "board_3d.js"
 hold_profiles_path = ROOT / "hold_profiles.js"
@@ -44,6 +45,7 @@ replacements = {
     "<!-- INLINE_DATA -->": (
         f'<script src="./data/tb2-hold-spectrum.js?v={cache_version(spectrum_path)}"></script>'
         f'<script src="./data/tb2-hold-profiles.js?v={cache_version(profiles_path)}"></script>'
+        f'<script src="./data/tb2-hold-vectors.js?v={cache_version(vectors_data_path)}"></script>'
         f'<script src="./data/tb2-hold-geometry.js?v={cache_version(hold_geometry_path)}"></script>'
         f'<script src="./data/tb2-mirror-40.js?v={cache_version(data_path)}"></script>'
         f'<script src="./data/tb2-route-evaluator.js?v={cache_version(route_evaluator_data_path)}"></script>'
@@ -88,6 +90,7 @@ shutil.copy2(ROOT / "index.html", DIST / "index.html")
 print("Built Pages app with separate JavaScript, TB2 data, and image assets")
 
 shutil.copy2(profiles_path, DIST / "data/tb2-hold-profiles.js")
+shutil.copy2(vectors_data_path, DIST / "data/tb2-hold-vectors.js")
 shutil.copy2(ROOT / "assets/tb2-hold-crops-atlas.webp", DIST / "assets/tb2-hold-crops-atlas.webp")
 
 shutil.copytree(ROOT / "docs/hold-references", DIST / "docs/hold-references")

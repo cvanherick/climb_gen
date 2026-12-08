@@ -107,14 +107,28 @@ test('the local file is fetched only from this machine and failures resolve to n
   assert.equal(await Vectors.fetchLocal({ fetchImpl: async () => ({ ok: true, json: async () => ({ nope: 1 }) }), location: { protocol: 'http:', hostname: 'localhost' } }), null);
 });
 
-test('local, Tension-derived data stays out of the shipped app and the repository', () => {
+test('only the chosen force-vector file ships; the raw local/ pipeline data stays out', () => {
+  // The tagged TB2 Mirror vectors ship on purpose (data/tb2-hold-vectors.js, from
+  // scripts/export_hold_vectors.js). Everything else under local/ (source
+  // screenshots, tables, intermediate files) stays out of builds and the repo.
   for (const script of ['scripts/build_pages.py', 'scripts/build_standalone.py']) {
     assert.ok(!/local[\\/]/.test(fs.readFileSync(path.join(ROOT, script), 'utf8')), `${script} must not reference local/`);
   }
   const ignored = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8').split(/\r?\n/).map((line) => line.trim());
   assert.ok(ignored.includes('local/'), '.gitignore must ignore local/');
   for (const name of fs.readdirSync(path.join(ROOT, 'data'))) {
+    if (name === 'tb2-hold-vectors.js') continue;
     const text = fs.readFileSync(path.join(ROOT, 'data', name), 'utf8');
     assert.ok(!text.includes('"route_score"') && !text.includes('"pull_basis"'), `data/${name} contains force-vector pipeline output`);
   }
+});
+
+test('the bundled force vectors match every installed TB2 Mirror hold', () => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'data/tb2-mirror-40.js'), 'utf8'), context);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'data/tb2-hold-vectors.js'), 'utf8'), context);
+  const placements = new Map(context.window.CLIMBGEN_DATA.placements.map((p) => [String(p.id), p]));
+  const { counts } = Vectors.normalize(context.window.CLIMBGEN_HOLD_VECTORS, placements, 'vectors-bundled');
+  assert.equal(counts.holds, placements.size);
+  assert.equal(counts.labelled, counts.holds, 'every hold has a reviewed vector');
 });
