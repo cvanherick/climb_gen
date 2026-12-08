@@ -15,6 +15,7 @@
     const maxExpanded = options.maxExpanded ?? 500;
     const beamWidth = options.beamWidth ?? 36;
     const maxDepth = options.maxDepth ?? 30;
+    const allowFlags = options.allowFlags ?? true;
     const style = options.style === 'static' || options.style === 'dynamic' ? options.style : 'any';
     const weights = {
       reach: 0.28, stability: 0.12, effort: 1, awkwardness: 1 / 90,
@@ -22,6 +23,7 @@
       repeatLimb: style === 'dynamic' ? 0.1 : 0.18,
       crossThrough: style === 'dynamic' ? 0.08 : style === 'static' ? 0.48 : 0.28,
       highFoot: style === 'dynamic' ? 0.06 : style === 'static' ? 0.28 : 0.16,
+      flagged: 0.9,
       ...(options.weights || {}),
     };
     const lookup = (id) => placements instanceof Map ? placements.get(String(id)) || placements.get(id) : placements[String(id)];
@@ -80,7 +82,8 @@
       const hands = [lookup(s.contacts.leftHand), lookup(s.contacts.rightHand)];
       const targets = nextTargets(s);
       const nearest = Math.min(...targets.map(h => Math.min(...hands.map(p => distance(p, h.position)))));
-      const feetY = (lookup(s.contacts.leftFoot).y + lookup(s.contacts.rightFoot).y) / 2;
+      const planted = ['leftFoot', 'rightFoot'].map((f) => s.contacts[f]).filter((id) => id != null).map(lookup);
+      const feetY = planted.reduce((sum, p) => sum + p.y, 0) / planted.length;
       const missingHands = middleIds.filter(id => !s.visited.has(id)).length
         + Number(!finishIds.has(s.contacts.leftHand)) + Number(!finishIds.has(s.contacts.rightHand));
       // Estimate both hand placements and the footwork needed to bring the hips
@@ -139,22 +142,31 @@
         for (let li = 0; li < LIMBS.length; li++) {
           const limb = LIMBS[li], isHand = li < 2;
           const otherLimbs = LIMBS.filter(other => other !== limb);
-          const support = otherLimbs.map(other => lookup(current.contacts[other]));
-          const supportHull = IK.convexHull(support);
-          for (const target of (isHand ? handholds : footTargets)) {
-            const id = idOf(target);
+          const support = otherLimbs.map(other => current.contacts[other] == null ? null : lookup(current.contacts[other]));
+          const supportHull = IK.convexHull(support.filter(Boolean));
+          // A foot may also flag (leave its hold, the leg a counterweight)
+          // while the other foot stays on: the `null` target.
+          const otherFoot = oppositeLimb[limb];
+          const mayFlag = allowFlags && !isHand && current.contacts[limb] != null && current.contacts[otherFoot] != null;
+          // One foot stays on the wall at all times: while a foot is flagged
+          // the standing foot may not move (that would be a hop). A flag only
+          // carries hand moves, until the flagged foot steps back on.
+          if (!isHand && current.contacts[limb] != null && current.contacts[otherFoot] == null) continue;
+          for (const target of [...(isHand ? handholds : footTargets), ...(mayFlag ? [null] : [])]) {
+            const flag = target == null;
+            const id = flag ? null : idOf(target);
             if (current.contacts[limb] === id) continue;
-            if (target.role === 7 && !middleComplete) continue;
-            // Feet can step onto a vacated start, a designated foothold, or a
-            // middle hold the hands have established.
-            if (!isHand && target.role === 6 && !current.visited.has(id)) continue;
-            const occupiedBy = LIMBS.filter((other) => other !== limb && current.contacts[other] === id);
+            if (!flag && target.role === 7 && !middleComplete) continue;
+            // Feet can use any hold on the route except the finish: footholds
+            // and every hand hold (start or middle, used or not yet), as long
+            // as no hand is on it at the time.
+            const occupiedBy = flag ? [] : LIMBS.filter((other) => other !== limb && current.contacts[other] === id);
             const canMatch = occupiedBy.length && (isHand
               ? occupiedBy.every((other) => other.endsWith('Hand'))
               : occupiedBy.every((other) => other.endsWith('Foot')));
             if (occupiedBy.length && !canMatch) continue;
             const contacts = { ...current.contacts, [limb]: id };
-            if (otherLimbs.some((other, i) => distance(target.position, support[i]) >
+            if (!flag && otherLimbs.some((other, i) => support[i] && distance(target.position, support[i]) >
               maxSpan[Number(!isHand) + Number(other.endsWith('Foot'))])) { invalidTransitions++; continue; }
             // A contact configuration recurs along many paths. Reuse a feasible
             // pose only for nearby incoming hips with the same bend branches.
@@ -172,23 +184,31 @@
             if (!feasible(pose)) { invalidTransitions++; continue; }
             const visited = new Set(current.visited);
             if (isHand && target.role !== 5) visited.add(id);
-            const targetPosition = target.position;
-            const oldPosition = lookup(current.contacts[limb]);
-            const movement = Math.hypot(targetPosition.x - oldPosition.x, targetPosition.y - oldPosition.y);
+            // A flagged foot's position is its hip in the planner's pose.
+            const targetPosition = flag ? pose.points[limb] : target.position;
+            const oldPosition = current.contacts[limb] == null ? current.pose.points[limb] : lookup(current.contacts[limb]);
+            const movement = flag ? 0 : Math.hypot(targetPosition.x - oldPosition.x, targetPosition.y - oldPosition.y);
             const torsoMove = Math.hypot(pose.torso.x - current.pose.torso.x, pose.torso.y - current.pose.torso.y);
-            const crossesBody = (limb.startsWith('left') && targetPosition.x > pose.torso.x + 8) || (limb.startsWith('right') && targetPosition.x < pose.torso.x - 8);
+            const crossesBody = !flag && (limb.startsWith('left') && targetPosition.x > pose.torso.x + 8) || (limb.startsWith('right') && targetPosition.x < pose.torso.x - 8);
             const oldCom = current.pose.diagnostics.centerOfMass;
             const releaseCom = { x: (oldCom.x + diag.centerOfMass.x) / 2, y: (oldCom.y + diag.centerOfMass.y) / 2 };
             const releaseDistance = IK.outsideHullDistance(releaseCom, supportHull);
             const supportPenalty = (style === 'dynamic' ? 0.28 : 0.60) * Math.min(3, (releaseDistance / 16) ** 2);
-            const feetSpan = distance(lookup(contacts.leftFoot), lookup(contacts.rightFoot));
+            const bothFeet = contacts.leftFoot != null && contacts.rightFoot != null;
+            const feetSpan = bothFeet ? distance(lookup(contacts.leftFoot), lookup(contacts.rightFoot)) : 12;
             const stancePenalty = 0.4 * Math.max(0, 1 - feetSpan / 12);
-            const isHighFoot = !isHand && targetPosition.y > pose.torso.y - 4 && targetPosition.y > oldPosition.y + 8;
-            const opposite = lookup(contacts[oppositeLimb[limb]]);
+            // Feet left crossed (left foot right of the right foot) are rare.
+            const feetCross = !bothFeet || contacts.leftFoot === contacts.rightFoot ? 0
+              : Math.max(0, lookup(contacts.leftFoot).x - lookup(contacts.rightFoot).x + 2);
+            const crossedFeetPenalty = 3 * weights.crossThrough * Math.min(1, feetCross / 8);
+            const isHighFoot = !flag && !isHand && targetPosition.y > pose.torso.y - 4 && targetPosition.y > oldPosition.y + 8;
+            const opposite = contacts[oppositeLimb[limb]] == null ? null : lookup(contacts[oppositeLimb[limb]]);
             const side = limb.startsWith('left') ? -1 : 1;
-            const crossesContact = side * (oldPosition.x - opposite.x) >= -2 && side * (targetPosition.x - opposite.x) < -4;
+            const crossesContact = !flag && opposite && side * (oldPosition.x - opposite.x) >= -2 && side * (targetPosition.x - opposite.x) < -4;
             let movementType;
-            if (canMatch) movementType = isHand ? 'hand match' : 'foot match';
+            if (flag) movementType = 'flag';
+            else if (!isHand && current.contacts[limb] == null) movementType = 'step from flag';
+            else if (canMatch) movementType = isHand ? 'hand match' : 'foot match';
             else if (crossesContact) movementType = isHand ? 'cross-through' : 'step through';
             else if (!isHand) movementType = isHighFoot ? 'high foot' : 'foot reposition';
             else if (current.path.at(-1)?.limb === limb) movementType = 'hand bump';
@@ -198,18 +218,26 @@
             // Prefer movement that keeps limbs on their own side and feet low
             // when alternatives reach the same route holds. These are soft
             // style costs: hard constraints still come from IK reach checks.
-            const crossPenalty = crossesBody ? weights.crossThrough : 0;
+            // Crossing a hand over is harder the farther across the body it
+            // goes: the position is weak and the arm wraps around the chest.
+            const handCross = isHand ? Math.max(0, -side * (targetPosition.x - pose.torso.x)) : 0;
+            const crossPenalty = isHand
+              ? weights.crossThrough * Math.min(8, (handCross / 9) ** 2)
+              : crossesBody ? weights.crossThrough : 0;
             const highFootPenalty = isHighFoot
               ? weights.highFoot * Math.min(2, (targetPosition.y - pose.torso.y + 4) / 20)
               : 0;
             const lungeBias = isHand && movement > 18
               ? (style === 'dynamic' ? -0.24 : style === 'static' ? 0.18 : 0) * Math.min(1, (movement - 18) / 18)
               : 0;
-            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty;
+            // A flag balances a move or two; staying on one foot for many
+            // moves is rare, so every move made while flagged costs a little.
+            const flaggedPenalty = bothFeet ? 0 : weights.flagged;
+            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + crossedFeetPenalty + flaggedPenalty;
             const next = {
               contacts, initialContacts: current.initialContacts, visited, pose, depth: depth + 1,
               g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + weights.stability * diag.stabilityCost + (diag.holdDirectionCost || 0) * 0.5 + (diag.footDifficultyCost || 0) * 0.15 + (diag.handDifficultyCost || 0) * 0.1 + (diag.handGripCost || 0) * 0.15 + repeatsLimb + movementQualityPenalty,
-              path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement, releaseSupportDistance: releaseDistance, movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag }],
+              path: [...current.path, { limb, label: labels[limb], movementType, movementDistance: movement, releaseSupportDistance: releaseDistance, movementQualityPenalty, id: flag ? null : target.id, role: flag ? null : target.role, contacts, pose, diagnostics: diag }],
             };
             const key = keyOf(next), previousCost = seen.get(key);
             if (previousCost != null && previousCost <= next.g) continue;

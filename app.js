@@ -126,8 +126,10 @@
     }
     updateRouteRings(route, Boolean($('hold-vectors')?.checked));
     activeRing.style.display = step ? '' : 'none';
-    if (step) {
-      const target = holdMap.get(String(step.id)), p = point(target.x, target.y);
+    // A flag has no hold: mark where the foot is instead.
+    const flagToe = step && step.id == null ? figure?.points?.[step.limb] : null;
+    if (step && (step.id != null || flagToe)) {
+      const target = flagToe || holdMap.get(String(step.id)), p = point(target.x, target.y);
       activeRing.setAttribute('cx', p.x);
       activeRing.setAttribute('cy', p.y);
     }
@@ -251,7 +253,7 @@
     const candidate = await routeGenerator.generatePlayable(
       { grade: targetGrade, name: climbName, sequence: generatedCount, style: climbStyle, named: Boolean(typedName) },
       (variant) => ClimbGenPlanner.planAsync({ holds: routeHolds(variant) }, holdMap, {
-        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, numAlternatives: 6,
+        maxExpanded: 500, beamWidth: 24, maxDepth: 24, style: climbStyle, numAlternatives: 6, allowFlags: new URLSearchParams(location.search).get('beta') !== 'legacy',
       }),
       { maxChecks: 8, styleCandidates: climbStyle === 'any' ? 2 : 3, onProgress: (attempt, total) => {
         $('board-status').textContent = `Checking route ${attempt} of ${total}`;
@@ -333,6 +335,11 @@
   }
   function betaRow(step, i, keyframes) {
     const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · dynamic' : '';
+    if (step.id == null) {
+      const li = document.createElement('li');
+      li.innerHTML = `<span class="step-number">${String(i + 1).padStart(2, '0')}</span><i class="step-dot foot"></i><span class="step-hold">flag <small>no hold</small></span><span class="step-limb">${step.label} · flag${dynamic}</span>`;
+      return li;
+    }
     return sequenceItem(i + 1, step.id, `${step.label} · ${step.movementType}${dynamic}`, step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand');
   }
   function plannerReport(result) {
@@ -393,7 +400,7 @@
       // The physics pass compares several betas; plan a wider set if needed.
       let result = problem.betaPlan;
       if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
-        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
+        result = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2, allowFlags: !legacyBeta });
       }
       if (stale()) return;
       if (!result.ok) {

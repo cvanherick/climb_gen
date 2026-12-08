@@ -35,6 +35,8 @@
     shoulderElevation:[0,170,0,180], shoulderCross:[-37,32,-75,65],
     elbow:[66,162,35,180], wrist:[0,30,0,66],
     hipElevation:[0,105,0,129], hipExtension:[0,23,0,35], hipSide:[-25,40,-48,65],
+    // Thigh twist, + external (knee turned out): frogging needs a lot of it.
+    hipRotation:[-25,40,-50,75],
     knee:[57,156,38,180], ankle:[-24,28,-55,42],
     spine:[0,28,0,46], neck:[0,18,0,45],
     fingerMCP:[0,71,0,90], fingerPIP:[0,92,0,108], fingerDIP:[0,65,0,80],
@@ -53,8 +55,17 @@
     edge:{outward:1.0,tilt:[.35,.85]}, jug:{outward:2.5,tilt:[.6,1.2]}, pinch:{outward:1.2,tilt:[.15,.7]},
     sloper:{outward:.5,tilt:[0,.45]}, pocket:{outward:1.2,tilt:[.3,.9]}, foot:{outward:.6,tilt:[.3,.9]},
   });
+  // Shoe-rubber friction on the surface a foot stands on, by grip type: how
+  // far the reaction may tilt toward or away from the wall (a worse foothold
+  // allows less).
+  // Pulling a hold away from the body's midline (a gaston) loads the weak
+  // shoulder abductors and rotators: a full gaston carrying this much force
+  // (BW) costs one extra unit of effort, about a heavily loaded shoulder.
+  const GASTON_SOFT = 0.35;
+  const FOOT_FRICTION = Object.freeze({ jug:.8, edge:.6, pinch:.5, pocket:.6, foot:.55, sloper:.3 });
   const FOOT_BELOW_HEAD = 5; // inches of clearance to any part of the shoe
   const PLANNING_HEADROOM = 11; // room for the pelvis to hang and toes to lift
+  const PLANNER_SHOULDER_DEPTH = 12; // inches from the board, for grip leverage
 
   function lookup(placements, id) {
     return placements instanceof Map ? placements.get(String(id)) || placements.get(id) : placements[String(id)];
@@ -158,6 +169,32 @@
     const gap=Math.min(headGap,neckGap,chestGap);
     return {gap,cost:Math.max(0,-headGap)**2+Math.max(0,-neckGap)**2+.7*Math.max(0,-chestGap)**2};
   }
+  // Closest distance between segments ab and cd in 3D.
+  function segmentGap(a,b,c,d) {
+    const u=vector(a,b),v=vector(c,d),w=vector(c,a);
+    const uu=dot(u,u),uv=dot(u,v),vv=dot(v,v),uw=dot(u,w),vw=dot(v,w),den=uu*vv-uv*uv;
+    let s=den>1e-9?clamp((uv*vw-vv*uw)/den,0,1):0;
+    let t=vv>1e-9?clamp((uv*s+vw)/vv,0,1):0;
+    s=uu>1e-9?clamp((uv*t-uw)/uu,0,1):0;
+    return Math.hypot(...w.map((x,i)=>x+u[i]*s-v[i]*t));
+  }
+  // Legs passing through each other, or crossed at the knees (left knee
+  // right of the right knee across the pelvis), which is rarely how a body
+  // stands: a cost in squared inches, like the arms' clearance.
+  const LEG_GAPS = [['Hip','Knee','Hip','Knee',5],['Hip','Knee','Knee','Ankle',4],['Knee','Ankle','Hip','Knee',4],['Knee','Ankle','Knee','Ankle',3.5]];
+  function legCrossing(pose) {
+    const p=key=>pose.points[key]&&{...pose.points[key],z:pose.depth[key]??0};
+    if(!p('leftKnee')||!p('rightKnee')||!p('leftAnkle')||!p('rightAnkle')) return 0;
+    let cost=0;
+    for(const [a,b,c,d,gap] of LEG_GAPS) {
+      const g=segmentGap(p('left'+a),p('left'+b),p('right'+c),p('right'+d));
+      if(g<gap) cost+=(gap-g)**2;
+    }
+    const right=unit(vector(p('leftHip'),p('rightHip')));
+    const knees=dot(vector(p('leftKnee'),p('rightKnee')),right);
+    if(knees<2) cost+=((2-knees)/3)**2;
+    return cost;
+  }
   function bendCircleAxes(x,y,z) {
     // Transport the wall axes from a limb pointing into the wall. Use an
     // orthonormal fallback if the limb points straight away from it.
@@ -176,6 +213,33 @@
     // sagittal projection vanish and suggest a false 180-degree fold.
     const elevation=Math.acos(clamp(vertical,-1,1))*DEG;
     return {elevation,extension,side:Math.asin(clamp(side*dot(thigh,right),-1,1))*DEG};
+  }
+  const KNEE_TURNOUT = 30; // resting hip rotation (deg, external): knees turned out off a steep wall
+  // Hip rotation (deg, + external), in the clinical (Grood–Suntay) sense:
+  // the twist of the kneecap about the thigh, from the reference that is
+  // perpendicular to both the thigh and the pelvis's side-to-side axis
+  // (pointing forward, into the wall, for a hanging leg). It reads 0 for a
+  // standing leg, a high step with the knee up, or a frog, and 180 for a knee
+  // folded under. Undefined for a straight knee, or for a thigh lying along
+  // the pelvis axis (pure sideways splits), where the reference vanishes.
+  function hipRotationDeg(hip,knee,ankle,right,side) {
+    const t=unit(vector(hip,knee)),shank=vector(ankle,knee);
+    const along=dot(shank,t),cap=shank.map((v,i)=>v-along*t[i]);
+    if(Math.hypot(...cap)<.15*Math.hypot(...shank)) return null;
+    const reference=cross(right,t);
+    if(Math.hypot(...reference)<.2) return null;
+    const r=unit(reference),a=unit(cap);
+    return side*Math.atan2(dot(cross(r,a),t),dot(r,a))*DEG;
+  }
+  // Resting bend direction of a knee for the hip→ankle line u: the same
+  // reference about u, turned out by KNEE_TURNOUT. A little of the pelvis's
+  // forward direction keeps it defined (and continuous) when u lies along
+  // the pelvis axis.
+  function kneeRestDirection(u,right,forward,side) {
+    const r=cross(right,u),f=dot(forward,u);
+    const d=unit(r.map((v,i)=>v+.15*(forward[i]-f*u[i])));
+    const turned=cross(u,d),angle=KNEE_TURNOUT*RAD*side;
+    return d.map((v,i)=>v*Math.cos(angle)+turned[i]*Math.sin(angle));
   }
   // Forearm roll (deg) of a palm normal n: 0 thumb-up neutral, + supination
   // (palm toward the flexion side), − pronation. With a straight arm the
@@ -226,12 +290,14 @@
         // Transport the wall axes to the leg chord. This stays continuous
         // when a planted toe passes directly below its hip in the board view.
         const [sideAxis,upAxis]=bendCircleAxes(ux,uy,uz);
-        // A high foot needs room for the knee to open sideways and down.
-        // A low foot can use more upward knee travel before the next step.
-        const restPhase=Math.atan2(-.26-.55*uy,knee.side*.75)+knee.yaw*.35;
         const onCircle=phase=>addScaled(center,
           sideAxis.map((v,i)=>v*Math.cos(phase)+upAxis[i]*Math.sin(phase)),across);
         const {down,right,forward}=knee.frame;
+        // The knee rests where the thigh is untwisted apart from a slight
+        // turn-out. A low foot then has the knee forward and out; a high foot
+        // is a step up a steep stair, hip flexed and the knee above the foot.
+        const cap=kneeRestDirection([ux,uy,uz],right,forward,knee.side);
+        const restPhase=Math.atan2(dot(cap,upAxis),dot(cap,sideAxis));
         const toeSide=dot(unit(vector(root,target)),right)*knee.side;
         const loss=phase=>{
           const point=onCircle(phase);
@@ -369,6 +435,63 @@
       kind: profile.kind || null,
     };
   }
+  // The directions a shoe pushes a foothold (in-plane, the way the foot
+  // presses the hold). A shoe stands on a hold's top or side: a labelled hold
+  // pushed down or sideways keeps its own cone; one whose vector points up
+  // (an undercling) or has no label is stood on from the top.
+  const STAND_ON_TOP = Object.freeze({ axes: [{ x: 0, y: -1 }], halfAngleDeg: 55, weight: 0, gripType: null });
+  function footCone(profile) {
+    const cone = holdCone(profile);
+    if (!cone || cone.weight < 1) return { ...STAND_ON_TOP, gripType: cone?.gripType || null };
+    const axes = cone.axes.filter(axis => axis.y <= 0.3);
+    return axes.length ? { ...cone, axes } : { ...STAND_ON_TOP, gripType: cone.gripType };
+  }
+  // The part of a ray cone on the side n·r ≥ 0 of a plane: the rays already
+  // inside, plus, where the plane cuts the cone, the combination of each cut
+  // ray with its nearest kept ray that lies on the plane (and the reverse).
+  // Every generated ray is a valid force direction; using nearest pairs
+  // instead of all pairs keeps the column count small and may leave a sliver
+  // of the exact intersection out (conservative).
+  function clipToHalfSpace(rays, normal) {
+    const side = rays.map(ray => dot(ray, normal));
+    const inside = [], outside = [];
+    side.forEach((s, i) => (s >= -1e-9 ? inside : outside).push(i));
+    if (!outside.length) return rays;
+    const out = inside.map(i => rays[i]);
+    const nearest = (i, pool) => pool.reduce((best, j) => (side[j] > 1e-9 || side[j] < -1e-9) && (best < 0 || dot(rays[i], rays[j]) > dot(rays[i], rays[best])) ? j : best, -1);
+    const pairs = new Set();
+    for (const j of outside) { const i = nearest(j, inside.filter(k => side[k] > 1e-9)); if (i >= 0) pairs.add(i * 64 + j); }
+    for (const i of inside) if (side[i] > 1e-9) { const j = nearest(i, outside); if (j >= 0) pairs.add(i * 64 + j); }
+    for (const key of pairs) {
+      const i = Math.floor(key / 64), j = key % 64;
+      const r = rays[i].map((v, k) => -side[j] * v + side[i] * rays[j][k]);
+      if (Math.hypot(...r) > 1e-9) out.push(unit(r));
+    }
+    return out;
+  }
+  // How much of a hold's grip the hand can use from where the arm is: the
+  // arm pulls best along itself, so the grip is scaled by how close the
+  // hand→shoulder line (in 3D) comes to a direction the hold can be pulled
+  // (inside its cone, out from the wall up to the grip's ratio). A sidepull
+  // leaned off is at full strength; with the body under or past it the arm
+  // runs across the pull and little force is usable. A jug can be pulled
+  // straight out, so it still works close in. Returns 0.1…1.
+  function gripLeverage(cone, hand, shoulder) {
+    if (!cone) return 1;
+    // The force the hold puts on a pulling hand points away from the shoulder.
+    const t = unit(vector(shoulder, hand));
+    const inPlane = Math.hypot(t[0], t[1]), half = Math.min(170, cone.halfAngleDeg) * RAD;
+    const outward = (GRIP[cone.gripType] || GRIP.edge).outward;
+    let best = -1;
+    for (const axis of cone.axes) {
+      const back = [-axis.x, -axis.y];
+      const phi = inPlane > 1e-6 ? clamp(Math.atan2(back[0] * t[1] - back[1] * t[0], back[0] * t[0] + back[1] * t[1]), -half, half) : 0;
+      const c = Math.cos(phi), s = Math.sin(phi);
+      const ratio = inPlane > 1e-6 ? clamp(-t[2] / inPlane, 0, outward) : outward;
+      best = Math.max(best, dot(unit([back[0] * c - back[1] * s, back[0] * s + back[1] * c, -ratio]), t));
+    }
+    return 0.1 + 0.9 * Math.max(0, best) ** 2;
+  }
   // Angle (radians) from an in-plane direction to the nearest cone axis.
   function coneAngle(cone, dx, dy) {
     const length = Math.hypot(dx, dy);
@@ -429,11 +552,8 @@
     }
     const [low, high] = (GRIP[open ? 'pinch' : profile?.gripType] || GRIP.edge).tilt;
     const along = fingers[0] * approach[0] + fingers[1] * approach[1], into = -approach[2];
-    // When the arm comes from beyond the fingertips (pressing a hold below
-    // the shoulder, a mantle), the palm turns over onto the hold: allow the
-    // tilt to grow toward fingers-into-the-wall, palm pressing along the pull.
-    const press = clamp(-along, 0, 1);
-    const beta = clamp(Math.atan2(into, along), low, high + (1.5 - high) * press);
+    // No palm-over press: nothing is mantled on a 40° overhang.
+    const beta = clamp(Math.atan2(into, along), low, high);
     const u = [fingers[0] * Math.cos(beta), fingers[1] * Math.cos(beta), -Math.sin(beta)];
     const n = [-fingers[0] * Math.sin(beta), -fingers[1] * Math.sin(beta), -Math.cos(beta)];
     return { u, n };
@@ -491,12 +611,50 @@
         if (direction.weight === 1) reviewedContacts++;
         grip = gripCost(target, direction.mismatch);
         if (grip != null) handGripCost += grip;
+        // Arm leverage on the hold, with the shoulder at a typical hang depth
+        // (the planner has no depth of its own).
+        const handCone = holdCone(target.profile);
+        if (handCone?.weight === 1) {
+          const leverage = gripLeverage(handCone, { x: target.x, y: target.y, z: target.z || 1 }, { x: root.x, y: root.y, z: PLANNER_SHOULDER_DEPTH });
+          directionCost += (1 - leverage) ** 2;
+          // Gaston: the hold's pull (the cone axis nearest hold→shoulder)
+          // pointing sideways away from the body's midline.
+          const lateral = { x: Math.cos(torso.theta), y: Math.sin(torso.theta) };
+          const neck = { x: torso.x - Math.sin(torso.theta) * body.torsoLength, y: torso.y + Math.cos(torso.theta) * body.torsoLength };
+          const handSide = Math.sign((target.x - neck.x) * lateral.x + (target.y - neck.y) * lateral.y) || LIMBS[limb].side;
+          const toShoulder = Math.atan2(root.y - target.y, root.x - target.x);
+          const off = a => Math.abs(Math.atan2(Math.sin(Math.atan2(a.y, a.x) - toShoulder), Math.cos(Math.atan2(a.y, a.x) - toShoulder)));
+          const axis = handCone.axes.reduce((best, a) => (off(a) < off(best) ? a : best));
+          const g = Math.max(0, handSide * (axis.x * lateral.x + axis.y * lateral.y));
+          directionCost += g * g;
+        }
+        // An undercling is used standing over it: the centre of mass above
+        // the hold, the arm curling it up.
+        const cone = holdCone(target.profile);
+        if (cone?.weight === 1 && cone.axes.every(axis => axis.y > 0.3)) {
+          directionCost += Math.max(0, (target.y + 4 - (torso.y + body.torsoLength * 0.48)) / 12) ** 2;
+        }
       }
-      const reachViolation = segmentViolation(a, b, d);
+      // A hand crossed past the body's midline reaches around the chest,
+      // so it gets less of the arm's length the farther across it goes.
+      let wrap = 0;
+      if (LIMBS[limb].kind === 'arm') {
+        const across = -LIMBS[limb].side * ((target.x - torso.x) * Math.cos(torso.theta) + (target.y - torso.y) * Math.sin(torso.theta));
+        wrap = 0.35 * Math.max(0, across);
+      }
+      const reachViolation = segmentViolation(a, b, d + wrap);
       if (LIMBS[limb].kind === 'leg') {
+        // A foot pushes its hold along the hold's direction (hip → hold).
+        const cone = footCone(target.profile);
+        if (cone.weight === 1) {
+          const angle = coneAngle(cone, target.x - root.x, target.y - root.y), free = Math.min(179, cone.halfAngleDeg) * RAD;
+          directionCost += (Math.max(0, angle - free) / (Math.PI - free)) ** 2;
+          directionContacts++;
+        }
         footDifficultyCost += spectrum?.footDifficulty(target, root).cost || 0;
+        // A foot stays below its head and never goes above the hip line.
         maxFootHeightViolation=Math.max(maxFootHeightViolation,
-          boneTarget.y+(torso.space?FOOT_BELOW_HEAD:PLANNING_HEADROOM)-headY);
+          boneTarget.y+(torso.space?FOOT_BELOW_HEAD:PLANNING_HEADROOM)-headY,target.y-root.y);
         angleSquared+=.26*(Math.max(0,boneTarget.y-root.y-2)/9)**2;
       }
       const difficulty = target.difficulty;
@@ -512,7 +670,7 @@
       const comfortMid = (comfortMin + comfortMax) / 2;
       maxReachViolation = Math.max(maxReachViolation, reachViolation);
       maxAngleViolation = Math.max(maxAngleViolation, angleViolation);
-      reachSquared += reachViolation * reachViolation + 2.2 * Math.max(0, d / (a + b) - 0.78) ** 2;
+      reachSquared += reachViolation * reachViolation + 2.2 * Math.max(0, (d + wrap) / (a + b) - 0.78) ** 2;
       angleSquared += angleViolation * angleViolation / 900 + 0.12 * ((angle - comfortMid) / 95) ** 2;
     }
     const com = { x: torso.x, y: torso.y + body.torsoLength * 0.48 };
@@ -630,7 +788,7 @@
     const hipForward=unit(cross(up,hipRight));
     const down=up.map(x=>-x);
     const height=point=>point.y*Math.cos(overhangDeg*RAD)-(point.z||0)*Math.sin(overhangDeg*RAD);
-    let footClearance=Infinity;
+    let footClearance=Infinity,footAboveHip=-Infinity;
     // Spine bend between pelvis and chest. Whole-trunk pitch is not a spine
     // bend; the legacy stance still counts it so its numbers stay comparable.
     add('spine','spine', Math.hypot(pose.torso.theta-(pose.torso.hipTheta||0),
@@ -663,11 +821,18 @@
         add(name('HipExtension'),'hipExtension',hipMotion.extension);
         add(name('HipSide'),'hipSide',hipMotion.side);
         add(name('Knee'),'knee',angleBetween(vector(knee,hip),vector(knee,ankle)));
+        const rotation=hipRotationDeg(hip,knee,ankle,hipRight,sign);
+        if(rotation!=null) add(name('HipRotation'),'hipRotation',rotation);
+        // A high foot is stepped onto with the knee above it, not folded under.
+        const footHeight=height(toe),high=clamp((footHeight-height(hip)+8)/20,0,1);
+        if(false && high>0) comfort+=high*(Math.max(0,footHeight+1-height(knee))/5)**2;
         add(name('Ankle'),'ankle',90-angleBetween(vector(ankle,knee),vector(heel,toe)));
         for(const part of [toe,heel,ankle]) footClearance=Math.min(footClearance,p('head').y-part.y,height(p('head'))-height(part));
+        // The foot never goes above the hip line (up the board).
+        footAboveHip=Math.max(footAboveHip,toe.y-hip.y);
       }
     }
-    return {angles,outside,comfort,footClearance,maxViolation:Math.max(0,...Object.values(outside))};
+    return {angles,outside,comfort,footClearance,footAboveHip,maxViolation:Math.max(0,...Object.values(outside))};
   }
   function constrainTorso(torso, geometry, body, space, motion, overhangDeg, pitchAdjustments = 2, physics = false) {
     const constrained = clampTorsoArticulation({ ...torso, space }, body, physics);
@@ -957,13 +1122,25 @@
     for (const [limb, spec] of Object.entries(LIMBS)) {
       if (unloaded.has(limb) || !P(limb)) continue;
       const origin = P(limb);
-      let rays, weight, cap = Infinity;
+      let rays, weight, cap = Infinity, rayExtra = null;
       if (spec.kind === 'leg') {
-        // A toe on a foothold: support up the wall within a friction cone
-        // (μ ≈ 0.6), including toe tension that draws the foot toward the wall
-        // (−z) on an overhang, plus pushing or smearing against the board.
-        // (Straight up the wall lies inside the four friction-cone edges.)
-        rays = [[0, .86, .51], [0, .86, -.51], [.51, .86, 0], [-.51, .86, 0], [0, 0, 1], [0, -.30, 1]];
+        // A shoe only pushes. The hold pushes the climber opposite the way the
+        // foot presses it (inside the hold's cone), tilted toward or away from
+        // the wall by rubber friction on that surface, plus a plain push
+        // against the board. The leg is never in tension: the force on the
+        // climber may not point away from the hip (no pulling with the leg;
+        // heel and toe hooks are not modelled).
+        const cone = footCone(pose.points[limb].profile);
+        const half = Math.min(80, cone.halfAngleDeg) * RAD;
+        const mu = FOOT_FRICTION[cone.gripType] ?? 0.5;
+        rays = [[0, 0, 1]];
+        for (const axis of cone.axes) for (const phi of [-half, half]) {
+          const c = Math.cos(phi), s = Math.sin(phi);
+          const n = [-(axis.x * c - axis.y * s), -(axis.x * s + axis.y * c)];
+          for (const tilt of [mu, -mu]) rays.push([n[0], n[1], tilt]);
+        }
+        const hip = P(limb.replace('Foot', 'Hip'));
+        if (hip) rays = clipToHalfSpace(rays.map(unit), unit(sub(hip, origin)));
         weight = 0.05;
       } else {
         const profile = pose.points[limb].profile;
@@ -977,24 +1154,58 @@
         const half = Math.min(170, cone.halfAngleDeg) * RAD * 0.95;
         const outward = (GRIP[cone.gripType] || GRIP.edge).outward;
         rays = [];
-        // The cone's two edge directions span its interior (half-angle < 90°).
-        for (const axis of cone.axes) for (const phi of [-half, half]) {
+        // The cone's two edge directions span its interior when the
+        // half-angle is under 90°; a wider cone also needs its centre.
+        for (const axis of cone.axes) for (const phi of half > 80 * RAD ? [-half, 0, half] : [-half, half]) {
           const c = Math.cos(phi), s = Math.sin(phi);
           const pull = [axis.x * c - axis.y * s, axis.x * s + axis.y * c];
           // The climber pulls the hold in-plane and out from the wall; the
           // hold's reaction on the hand is the opposite.
           for (const out of [0, outward]) rays.push([-pull[0], -pull[1], -out]);
         }
+        // An arm only pulls: the force on the climber at the hand may not
+        // push the hand toward the shoulder. (On a 40° overhang nothing is
+        // mantled or pressed.)
+        // Checked in 3D and also up and across the wall: on the overhang the
+        // shoulder is far out from the board, so pulling an overhead
+        // undercling outward would otherwise pass while the hand in fact
+        // pushes up toward the shoulder.
+        const shoulder = P(limb.replace('Hand', 'Shoulder'));
+        if (shoulder) {
+          rays = clipToHalfSpace(rays.map(unit), unit(sub(origin, shoulder)));
+          const inPlane = [origin[0] - shoulder[0], origin[1] - shoulder[1], 0];
+          if (Math.hypot(...inPlane) > 1e-6) rays = clipToHalfSpace(rays, unit(inPlane));
+        }
         const strength = Number.isFinite(cone.strength) ? cone.strength : 0.5;
-        const fSoft = 0.25 + 0.85 * strength;
+        // The usable grip shrinks when the arm runs across the hold's pull.
+        const leverage = shoulder ? gripLeverage(cone, { x: origin[0], y: origin[1], z: origin[2] },
+          { x: shoulder[0], y: shoulder[1], z: shoulder[2] }) : 1;
+        const fSoft = (0.25 + 0.85 * strength) * leverage;
         weight = 1 / fSoft ** 2;
-        cap = profile?.kind === 'foot' ? 0.3 : 0.6 + 0.9 * strength;
+        // Pulling a hold toward the body's midline uses the lats and chest;
+        // pulling it away (a gaston: thumb down, elbow out) loads the weak
+        // shoulder abductors and rotators. Each direction pays extra by how
+        // far it pulls away from the midline (see GASTON_SOFT).
+        const neck = P('neck'), leftShoulder = P('leftShoulder'), rightShoulder = P('rightShoulder');
+        if (neck && leftShoulder && rightShoulder) {
+          // Sideways, along the shoulder line, toward the hand's own side.
+          const lateral = unit([rightShoulder[0] - leftShoulder[0], rightShoulder[1] - leftShoulder[1], 0]);
+          const handSide = Math.sign((origin[0] - neck[0]) * lateral[0] + (origin[1] - neck[1]) * lateral[1]) || LIMBS[limb].side;
+          const away = lateral.map(v => v * handSide);
+          rayExtra = rays.map(ray => {
+            const pull = Math.hypot(ray[0], ray[1]);
+            const g = pull > 1e-6 ? Math.max(0, -(ray[0] * away[0] + ray[1] * away[1]) / pull) : 0;
+            return g * g / GASTON_SOFT ** 2;
+          });
+        }
+        cap = (profile?.kind === 'foot' ? 0.3 : 0.6 + 0.9 * strength) * leverage;
       }
       // A hand or toe also resists a little twisting (finger/wrist and toe
       // friction moments), which keeps matched two-point stances from being
       // knife-edges. Costed as (moment / capacity)²; capacity in BW·in.
+      if (!rays.length) continue; // nothing this limb can carry here
       const momentCapacity = spec.kind === 'leg' ? 0.8 : 0.6;
-      contacts.push({ limb, origin, rays: rays.map(unit), weight, cap, momentCapacity, momentWeight: 1 / momentCapacity ** 2 });
+      contacts.push({ limb, origin, rays: rays.map(unit), rayExtra, weight, cap, momentCapacity, momentWeight: 1 / momentCapacity ** 2 });
     }
     // In-plane couples: they resist the "barn door" roll about a line of contacts.
     const COUPLES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
@@ -1013,6 +1224,7 @@
     }
     const rows = 6 + jointAxes.length;
     const A = new Float64Array(rows * count), rayOf = new Float64Array(count * 3), momentOf = new Float64Array(count * 3), owner = new Int32Array(count);
+    const extra = new Float64Array(count); // per-direction cost (gaston)
     const target = new Float64Array(rows);
     target[0] = -EQ * gravity[0]; target[1] = -EQ * gravity[1]; target[2] = -EQ * gravity[2];
     jointAxes.forEach((row, i) => { target[6 + i] = -row.scale * row.gravity; });
@@ -1023,7 +1235,8 @@
       // torque component of ray r is a·(l×r) = r·(a×l).
       const jointLevers = jointAxes.map(row => row.joint.contacts.includes(contact.limb)
         ? cross(row.axis, sub(contact.origin, row.joint.at)).map(v => v * row.scale) : null);
-      for (const ray of contact.rays) {
+      for (const [ri, ray] of contact.rays.entries()) {
+        extra[k] = contact.rayExtra?.[ri] || 0;
         const base = k * rows, moment = cross(lever, ray);
         A[base] = EQ * ray[0]; A[base + 1] = EQ * ray[1]; A[base + 2] = EQ * ray[2];
         A[base + 3] = EQ * moment[0] / TORQUE_SCALE; A[base + 4] = EQ * moment[1] / TORQUE_SCALE; A[base + 5] = EQ * moment[2] / TORQUE_SCALE;
@@ -1062,7 +1275,7 @@
         for (let q = 0; q < shared.length; q++) { const r = shared[q]; g += A[baseA + r] * A[baseB + r]; }
         if (owner[a] === owner[b]) g += contacts[owner[a]].weight * (rayOf[3 * a] * rayOf[3 * b] + rayOf[3 * a + 1] * rayOf[3 * b + 1] + rayOf[3 * a + 2] * rayOf[3 * b + 2])
           + contacts[owner[a]].momentWeight * (momentOf[3 * a] * momentOf[3 * b] + momentOf[3 * a + 1] * momentOf[3 * b + 1] + momentOf[3 * a + 2] * momentOf[3 * b + 2]);
-        if (a === b) g += 1e-9;
+        if (a === b) g += 1e-9 + extra[a];
         G[a * count + b] = g; G[b * count + a] = g;
       }
     }
@@ -1070,9 +1283,11 @@
     const residual = new Float64Array(rows);
     for (let r = 0; r < rows; r++) residual[r] = -target[r];
     const contactForce = new Float64Array(contacts.length * 3), contactMoment = new Float64Array(contacts.length * 3);
+    let directionEffort = 0;
     for (let c = 0; c < count; c++) {
       const value = coefficient[c];
       if (!value) continue;
+      directionEffort += extra[c] * value * value;
       for (let r = 0; r < rows; r++) residual[r] += value * A[c * rows + r];
       for (let i = 0; i < 3; i++) {
         contactForce[3 * owner[c] + i] += value * rayOf[3 * c + i];
@@ -1093,7 +1308,7 @@
       jointLoads[joint] = Math.sqrt(load);
       if (jointLoads[joint] > peak.load) peak = { joint, load: jointLoads[joint] };
     }
-    let gripEffort = 0;
+    let gripEffort = directionEffort;
     const out = contacts.map((contact, i) => {
       const f = [contactForce[3 * i], contactForce[3 * i + 1], contactForce[3 * i + 2]];
       const magnitude = Math.hypot(...f);
@@ -1107,7 +1322,7 @@
     return {
       center: com, gravity: { x: gravity[0], y: gravity[1], z: gravity[2] }, contacts: out,
       forceResidual, torqueResidual, jointLoads, peakJoint: peak, jointEffort, gripEffort,
-      effort: jointEffort + gripEffort, objective: equilibrium + jointEffort + gripEffort, coefficients: coefficient,
+      effort: jointEffort + gripEffort, objective: equilibrium + jointEffort + gripEffort, coefficients: coefficient, columns: count,
     };
   }
   function supportForces(pose, overhangDeg = 40, previousContacts = null, scenario) {
@@ -1256,6 +1471,17 @@
     }
     return {rows,scenarios};
   }
+  // Toe of a flagged leg: an offset from the pelvis in the wall plane, about
+  // 2 in off the board, drawn back within the leg's reach of its hip.
+  const FLAG_TOE_DEPTH = 2;
+  function flagTarget(limb, torso, body, flag) {
+    const hip = rootFor(limb, torso, body);
+    let toe = { x: torso.x + flag.x, y: torso.y + flag.y, z: FLAG_TOE_DEPTH };
+    const reach = body.upperLeg + body.lowerLeg + body.footLength * 0.6 - 2;
+    const d = distance(hip, toe);
+    if (d > reach) toe = addScaled(hip, vector(hip, toe), reach / d);
+    return toe;
+  }
   // Playback projects the requested pose onto the reach limits without
   // rerunning the planner's search for a preferred stance.
   function poseAt(torso, contacts, placements, options = {}) {
@@ -1323,7 +1549,13 @@
     let maxSegmentResidual = 0;
     for (const limb of Object.keys(LIMBS)) {
       const id = contacts[limb];
-      if (id == null && physics) {
+      // A flagged leg: no hold, its toe placed against the wall where the
+      // solver puts it (relative to the pelvis) as a counterweight.
+      const otherFoot = LIMBS[limb].side < 0 ? 'rightFoot' : 'leftFoot';
+      const flagged = id == null && physics && LIMBS[limb].kind === 'leg' && options.space?.flag && contacts[otherFoot] != null
+        ? flagTarget(limb, torso, body, options.space.flag) : null;
+      if (flagged) pose.freeLimbs = [...(pose.freeLimbs || []), limb];
+      if (id == null && physics && !flagged) {
         // A limb off the wall (feet cut loose, campusing) hangs along gravity.
         const wallAngle = (options.overhangDeg ?? 40) * RAD, down = [0, -Math.cos(wallAngle), Math.sin(wallAngle)];
         const root = rootFor(limb, torso, body), arm = LIMBS[limb].kind === 'arm';
@@ -1337,8 +1569,8 @@
         pose.bendOffsets[limb] = options.bendOffsets?.[limb] ?? 0;
         continue;
       }
-      if (id == null) { pose.points[limb] = rootFor(limb, torso, body); continue; }
-      const point=lookup(placements,id);
+      if (id == null && !flagged) { pose.points[limb] = rootFor(limb, torso, body); continue; }
+      const point=flagged || lookup(placements,id);
       const endpoint=options.space?contactAnchor(limb,point):point;
       const root = rootFor(limb, torso, body);
       let [a, b] = lengths(limb, body, endpoint, motion);
@@ -1427,9 +1659,11 @@
     pose.diagnostics.jointAnglesDeg=joints.angles;
     pose.diagnostics.jointViolationsDeg=joints.outside;
     pose.diagnostics.articulationCost=joints.comfort;
+    if(pose.depth) bodyCollision+=legCrossing(pose);
     pose.diagnostics.bodyCollision=bodyCollision;
     pose.diagnostics.minArmClearance=minArmClearance;
     pose.diagnostics.footClearance=joints.footClearance;
+    pose.diagnostics.footAboveHip=joints.footAboveHip;
     pose.diagnostics.maxAngleViolationDeg=joints.maxViolation;
     pose.diagnostics.kinematic = pose.diagnostics.reachable && maxSegmentResidual < 0.1
       && joints.maxViolation<.1 && joints.footClearance>=FOOT_BELOW_HEAD-.001 && minArmClearance>=-.1;
@@ -1446,5 +1680,5 @@
     }
     return out;
   }
-  return { DEFAULT_BODY, LIMBS, JOINT_LIMITS, FOOT_BELOW_HEAD, solve, poseAt, interpolate, lookup, contactAnchor, segmentViolation, convexHull, outsideHullDistance, holdCone, coneAngle, directionPenalty, gripCost, handFrame, blendFrames, contactEffort, spatialCenterOfMass, SEGMENT_MASSES, JOINT_CAPACITY, GRIP, supportForces, usableBalance, forceRanges };
+  return { DEFAULT_BODY, LIMBS, JOINT_LIMITS, FOOT_BELOW_HEAD, hipRotationDeg, footCone, gripLeverage, solve, poseAt, interpolate, lookup, contactAnchor, segmentViolation, convexHull, outsideHullDistance, holdCone, coneAngle, directionPenalty, gripCost, handFrame, blendFrames, contactEffort, spatialCenterOfMass, SEGMENT_MASSES, JOINT_CAPACITY, GRIP, supportForces, usableBalance, forceRanges };
 });

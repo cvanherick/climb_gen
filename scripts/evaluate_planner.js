@@ -98,7 +98,7 @@ function motionRow(index, fixture, Animation, Board3D) {
   const fps = Number(args.fps || 15);
   const began = performance.now();
   const rank = Boolean(args.rank) && !args.legacy;
-  const planned = Planner.plan(problem, holdMap, { maxExpanded: 500, beamWidth: 30, maxDepth: 24, ...(rank ? { numAlternatives: 6, alternativeDepthSlack: 2 } : {}) });
+  const planned = Planner.plan(problem, holdMap, { maxExpanded: 500, beamWidth: 30, maxDepth: 24, allowFlags: !args.legacy, ...(rank ? { numAlternatives: 6, alternativeDepthSlack: 2 } : {}) });
   const planMs = performance.now() - began;
   const row = { index, grade: candidate.source.grade, found: planned.ok, planMs: round(planMs, 0) };
   if (!planned.ok) return { ...row, failure: planned.reason };
@@ -120,8 +120,8 @@ function motionRow(index, fixture, Animation, Board3D) {
   const frames = [];
   for (let t = 0; t <= timeline.duration; t += 1000 / fps) frames.push(timeline.sample(t).pose);
   const settled = [timeline.sample(0).pose, ...timeline.segments.map((s) => timeline.sample(s.start + s.duration - 1e-6).pose)];
-  const hardByJoint = {};
-  let comfortFrames = 0, hardFrames = 0, usable = 0, maxHard = 0, handForces = 0, handOutside = 0, balanced = 0;
+  const hardByJoint = {}, hardMaxByJoint = {};
+  let footAboveHip = 0, comfortFrames = 0, hardFrames = 0, usable = 0, maxHard = 0, handForces = 0, handOutside = 0, balanced = 0;
   const comfortCosts = [], forceResiduals = [], torqueResiduals = [], comDepths = [], physicsResiduals = [], efforts = [];
   // Static balance is measured two ways on every frame: the legacy display
   // solver (supportForces) and the physics model (contactEffort: hand forces
@@ -133,8 +133,12 @@ function motionRow(index, fixture, Animation, Board3D) {
     if (d.articulationCost > 1e-9) comfortFrames++;
     if (d.maxAngleViolationDeg > 0) hardFrames++;
     maxHard = Math.max(maxHard, d.maxAngleViolationDeg);
-    for (const name of Object.keys(d.jointViolationsDeg || {})) hardByJoint[jointType(name)] = (hardByJoint[jointType(name)] || 0) + 1;
+    for (const [name, excess] of Object.entries(d.jointViolationsDeg || {})) {
+      hardByJoint[jointType(name)] = (hardByJoint[jointType(name)] || 0) + 1;
+      hardMaxByJoint[jointType(name)] = Math.max(hardMaxByJoint[jointType(name)] || 0, round(excess, 1));
+    }
     comDepths.push(d.centerOfMass.z);
+    if ((d.footAboveHip ?? -1) > 0.5) footAboveHip++;
     const effort = IK.contactEffort(pose);
     if (effort) {
       physicsResiduals.push(effort.forceResidual);
@@ -170,6 +174,7 @@ function motionRow(index, fixture, Animation, Board3D) {
     hardFramesPct: share(hardFrames, frames.length),
     maxHardExcessDeg: round(maxHard, 1),
     hardByJoint,
+    hardMaxByJoint,
     balancedFramesPct: share(balanced, frames.length),
     settledBalancedPct: share(settledBalanced, settled.length),
     meanPhysicsResidual: round(mean(physicsResiduals)),
@@ -188,7 +193,7 @@ function motionRow(index, fixture, Animation, Board3D) {
     plannerHandOutsideConePct: share(planner.outside, planner.checked),
     plannerHandWrongPct: share(planner.wrong, planner.checked),
     meanComDepth: round(mean(comDepths), 1),
-    _counts: { frames: frames.length, comfortFrames, hardFrames, usable, balanced, settled: settled.length, settledUsable, settledBalanced,
+    _counts: { frames: frames.length, footAboveHip, comfortFrames, hardFrames, usable, balanced, settled: settled.length, settledUsable, settledBalanced,
       keyframes: keyframeReports.length, keyframesBalanced: keyframeReports.filter((r) => r.balanced).length, keyframesFeasible: keyframeReports.filter((r) => r.feasible).length,
       handForces, handOutside, plannerChecked: planner.checked, plannerOutside: planner.outside, plannerWrong: planner.wrong,
       comfortCosts, forceResiduals, physicsResiduals, efforts, comDepths },
@@ -214,6 +219,7 @@ function motionReport() {
     hardFramesPct: share(sum('hardFrames'), sum('frames')),
     maxHardExcessDeg: round(Math.max(0, ...ok.map((r) => r.maxHardExcessDeg)), 1),
     hardByJoint: ok.reduce((acc, r) => { for (const [k, v] of Object.entries(r.hardByJoint)) acc[k] = (acc[k] || 0) + v; return acc; }, {}),
+    hardMaxByJoint: ok.reduce((acc, r) => { for (const [k, v] of Object.entries(r.hardMaxByJoint)) acc[k] = Math.max(acc[k] || 0, v); return acc; }, {}),
     balancedFramesPct: share(sum('balanced'), sum('frames')),
     settledBalancedPct: share(sum('settledBalanced'), sum('settled')),
     meanPhysicsResidual: round(mean(all('physicsResiduals'))),
@@ -228,6 +234,7 @@ function motionReport() {
     plannerHandOutsideConePct: share(sum('plannerOutside'), sum('plannerChecked')),
     plannerHandWrongPct: share(sum('plannerWrong'), sum('plannerChecked')),
     meanComDepth: round(mean(all('comDepths')), 1),
+    footAboveHipFramesPct: share(sum('footAboveHip'), sum('frames')),
     meanRevealMs: round(mean(ok.map((r) => r.revealMs)), 0),
     p90RevealMs: round(percentile(ok.map((r) => r.revealMs), 0.9), 0),
   };
