@@ -176,6 +176,28 @@ class FixtureVideo extends EventTarget {
     });
   }
 }
+test('analysis can prepare a video when only metadata arrives until the first seek',async()=>{
+  const video=new EventTarget();
+  video.currentTime=0; video.readyState=0;
+  Object.defineProperty(video,'src',{set(){
+    video.readyState=1;
+    video.dispatchEvent(new Event('loadedmetadata'));
+  }});
+  const signal=new AbortController().signal;
+  await Video.loadMetadata(video,'blob:fixture',signal);
+  const decoded=Video.seekDecoded(video,0,signal);
+  video.readyState=2;
+  video.dispatchEvent(new Event('loadeddata'));
+  assert.deepEqual(await decoded,{time:0,presented:false});
+});
+
+test('cancelling metadata preparation releases its listeners',async()=>{
+  const video=new EventTarget(), controller=new AbortController();
+  const pending=Video.loadMetadata(video,'blob:fixture',controller.signal);
+  controller.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+});
+
 test('frame navigation and all dependent views use presented timestamps on variable frame rate footage',async()=>{
   const video=new FixtureVideo([0,.027,.091,.145,.244,.342]);
   const seen=[];

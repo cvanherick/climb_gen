@@ -9,7 +9,27 @@
     }
     return low;
   }
-  function seekDecoded(video, time, signal) {
+  function loadMetadata(video,source,signal,timeoutMs=8000) {
+    return new Promise((resolve,reject)=>{
+      let timer;
+      const cleanup=()=>{
+        clearTimeout(timer);
+        video.removeEventListener('loadedmetadata',ready);
+        video.removeEventListener('error',failed);
+        signal?.removeEventListener('abort',aborted);
+      };
+      const ready=()=>{cleanup();resolve();};
+      const failed=()=>{cleanup();reject(new Error('The analysis decoder could not open this clip.'));};
+      const aborted=()=>{cleanup();reject(new DOMException('Cancelled','AbortError'));};
+      if (signal?.aborted) { aborted(); return; }
+      video.addEventListener('loadedmetadata',ready,{once:true});
+      video.addEventListener('error',failed,{once:true});
+      signal?.addEventListener('abort',aborted,{once:true});
+      timer=setTimeout(failed,timeoutMs);
+      video.src=source;
+    });
+  }
+  function seekDecoded(video, time, signal, {presentationWaitMs=140}={}) {
     return new Promise((resolve, reject) => {
       let callback, timer;
       let mediaTime;
@@ -17,15 +37,19 @@
         clearTimeout(timer);
         if (callback != null) video.cancelVideoFrameCallback(callback);
         video.removeEventListener('seeked', seeked);
+        video.removeEventListener('loadeddata', ready);
+        video.removeEventListener('canplay', ready);
         video.removeEventListener('error', failed);
         signal?.removeEventListener('abort', aborted);
       };
       const finish = () => { cleanup(); resolve({ time: mediaTime ?? video.currentTime, presented: mediaTime != null }); };
       const seeked = () => {
+        if (video.readyState<2) return;
         clearTimeout(timer);
         if (mediaTime != null || !video.requestVideoFrameCallback) finish();
-        else timer = setTimeout(finish, 140);
+        else timer = setTimeout(finish, presentationWaitMs);
       };
+      const ready = () => { if (!video.seeking && Math.abs(video.currentTime-time)<.05) seeked(); };
       const failed = () => { cleanup(); reject(new Error('The browser could not decode this video.')); };
       const aborted = () => { cleanup(); reject(new DOMException('Cancelled', 'AbortError')); };
       if (signal?.aborted) { aborted(); return; }
@@ -35,6 +59,8 @@
       }
       signal?.addEventListener('abort', aborted, { once:true });
       video.addEventListener('seeked', seeked, { once:true });
+      video.addEventListener('loadeddata',ready);
+      video.addEventListener('canplay',ready);
       video.addEventListener('error', failed, { once:true });
       if (video.requestVideoFrameCallback) callback = video.requestVideoFrameCallback((_now, metadata) => {
         callback = null;
@@ -42,7 +68,8 @@
         if (!video.seeking && video.readyState>=2) finish();
       });
       timer = setTimeout(failed, 8000);
-      video.currentTime = time;
+      try { video.currentTime = time; }
+      catch { failed(); }
     });
   }
   function attach(video, draw) {
@@ -123,7 +150,7 @@
       async step(direction,samples) { if (!stepped) await step(direction,samples); },
     };
   }
-  const api = { attach, lowerBound, seekDecoded };
+  const api = { attach, loadMetadata, lowerBound, seekDecoded };
   root.ClimbGenVideo = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
 })(globalThis);

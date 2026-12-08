@@ -3,7 +3,7 @@
   const packageRoot = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
   const modelAssetPath = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
   const scriptURL = document.currentScript?.src;
-  async function landmarker() {
+  async function createLandmarker() {
     try {
       const { FilesetResolver, PoseLandmarker } = await import(packageRoot + '/vision_bundle.mjs');
       const files = await FilesetResolver.forVisionTasks(packageRoot + '/wasm');
@@ -14,6 +14,24 @@
     } catch (error) {
       throw new Error('The pose tracker could not load. Check your internet connection and retry, or open a saved review.',{cause:error});
     }
+  }
+  function landmarker(signal) {
+    return new Promise((resolve,reject)=>{
+      let settled=false, timer;
+      const finish=(error,model)=>{
+        if (settled) { model?.close(); return; }
+        settled=true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort',abort);
+        if (error) reject(error);
+        else resolve(model);
+      };
+      const abort=()=>finish(new DOMException('Cancelled','AbortError'));
+      if (signal.aborted) { abort(); return; }
+      signal.addEventListener('abort',abort,{once:true});
+      timer=setTimeout(()=>finish(new Error('The pose tracker timed out while loading. Retry when the connection is stable.')),35000);
+      createLandmarker().then(model=>finish(null,model),finish);
+    });
   }
   function read(model, image, t) {
     const { landmarks, worldLandmarks } = model.detectForVideo(image,t*1000);
@@ -67,7 +85,7 @@
       for (let i=0; i<expected; i++) {
         signal.throwIfAborted();
         const target=Math.min(bounds.start+i*step,Math.max(bounds.start,bounds.end-.001));
-        const decoded = await root.ClimbGenVideo.seekDecoded(video,target,signal);
+        const decoded = await root.ClimbGenVideo.seekDecoded(video,target,signal,{presentationWaitMs:32});
         // Seeking onto a frame whose presentation starts just before the
         // selected range can display that frame at the first selected time.
         const t = Math.min(bounds.end,Math.max(bounds.start,decoded.time));
@@ -87,7 +105,10 @@
         }
         signal.throwIfAborted();
         if (!currentWorker) {
-          model ??= await landmarker();
+          if (!model) {
+            update(frames.length,i/expected,'loading main-thread tracker');
+            model=await landmarker(signal);
+          }
           signal.throwIfAborted();
           frame=read(model,canvas,t);
         }

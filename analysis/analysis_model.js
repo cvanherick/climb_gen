@@ -19,7 +19,7 @@
   const mix = (a,b,t) => a && b ? {x:lerp(a.x,b.x,t),y:lerp(a.y,b.y,t),z:lerp(a.z??0,b.z??0,t),
     confidence:Math.min(confidence(a),confidence(b))} : null;
   function named(landmarks) {
-    if (!landmarks || landmarks.length<33) return null;
+    if (!landmarks || landmarks.length<33 || landmarks.slice(0,33).some(p=>!Number.isFinite(p?.x) || !Number.isFinite(p.y))) return null;
     const out = {};
     for (const [key,index] of Object.entries(joints)) out[key] = landmarks[index];
     for (const [side,wrist,pinky,index] of [['left',15,17,19],['right',16,18,20]]) {
