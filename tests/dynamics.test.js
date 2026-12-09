@@ -93,12 +93,11 @@ test('dyno planning throws past the launch stance\'s reach and keeps the other h
   assert.ok(step.dynamic.kept.includes(other));
   assert.ok(step.dynamic.screen.flightDistance >= 2, 'the catch lies beyond what the launch stance reaches');
   for (const limb of step.dynamic.released.filter((l) => l !== step.limb)) assert.equal(step.contacts[limb], null);
-  // From a hang the hands only match or finish until a foot is back on.
-  for (const later of plan.steps.slice(throwIndex + 1)) {
-    const before = plan.steps[plan.steps.indexOf(later) - 1].contacts;
-    if (before.leftFoot == null && before.rightFoot == null && later.limb.endsWith('Hand')) {
-      assert.ok(later.role === 7 || later.movementType === 'hand match', later.movementType);
-    }
+  // An arm cannot pull the body up statically: hanging from `middle`, the
+  // finish 20 in above it needs a foot back on or another throw.
+  for (const [index, later] of plan.steps.entries()) {
+    const before = plan.steps[index - 1]?.contacts ?? plan.initialContacts;
+    if (before.leftFoot == null && before.rightFoot == null && later.role === 7 && later.movementType !== 'hand match') assert.ok(later.dynamic, later.movementType);
   }
   assert.ok(!Planner.plan(route, placements, {}).steps.some((s) => s.dynamic), 'other styles stay static');
 });

@@ -42,6 +42,9 @@
       // Dynamic moves: cost per unit of modelled demand (drive or catch
       // force over capacity), per foot cut loose, and the style's bonus.
       dynamicDemand: 0.6, feetCut: 0.25, dynamicBonus: 0.55,
+      // A hand move with a foot off: cost per unit of the load the limbs
+      // left on carry, over their capacity.
+      holdDemand: 0.6,
       ...(options.weights || {}),
     };
     const lookup = (id) => placements instanceof Map ? placements.get(String(id)) || placements.get(id) : placements[String(id)];
@@ -145,8 +148,17 @@
     const handCap = (p, shoulder) => IK.gripCap(p.profile, IK.gripLeverage(IK.holdCone(p.profile),
       { x: p.x, y: p.y, z: p.z || 1 }, { x: shoulder.x, y: shoulder.y, z: IK.PLANNER_SHOULDER_DEPTH }));
     const shoulderOf = (pose, limb) => pose.points[limb.replace('Hand', 'Shoulder')];
+    const gravity = Dynamics.gravityVector(overhangDeg), armReach = Dynamics.reachLimits('arm').max;
+    const comOf = (pose) => [pose.points.pelvis.x, pose.points.pelvis.y + Dynamics.COM_ABOVE_PELVIS, LAUNCH_COM_DEPTH];
+    // The limbs on holds in `contacts`, less `excluded`, as dynamics.js
+    // contacts; hand caps use `pose`'s shoulders.
+    const stanceOf = (contacts, pose, excluded = []) => LIMBS.filter((l) => contacts[l] != null && !excluded.includes(l)).map((l) => {
+      const p = lookup(contacts[l]);
+      return { limb: l, point: pointOf(p), cap: l.endsWith('Hand') ? handCap(p, shoulderOf(pose, l)) : null };
+    });
     /* Dynamic hand moves from `current` to `target`: the other hand stays
-       on and one or both planted feet cut loose. The catch stance must be
+       on and any planted foot may cut loose; from a hang it is a campus
+       throw off the hands alone. The catch stance must be
        reachable, the catch must lie outside what the launch stance reaches
        (otherwise it is a static reach, planned as one), and the dynamic
        screen must find a throw within the modelled drive and catch strength. */
@@ -155,13 +167,8 @@
       const planted = ['leftFoot', 'rightFoot'].filter((foot) => current.contacts[foot] != null);
       const oldPosition = lookup(current.contacts[limb]);
       const movement = distance(target.position, oldPosition);
-      const pelvis = current.pose.points.pelvis;
-      const launch = { com: [pelvis.x, pelvis.y + Dynamics.COM_ABOVE_PELVIS, LAUNCH_COM_DEPTH],
-        contacts: LIMBS.filter((l) => current.contacts[l] != null).map((l) => {
-          const p = lookup(current.contacts[l]);
-          return { limb: l, point: pointOf(p), cap: l.endsWith('Hand') ? handCap(p, shoulderOf(current.pose, l)) : null };
-        }) };
-      const subsets = planted.length === 2 ? [[planted[0]], [planted[1]], []] : [[]];
+      const launch = { com: comOf(current.pose), contacts: stanceOf(current.contacts, current.pose) };
+      const subsets = [...planted.map((foot) => [foot]), []];
       const out = [];
       for (const keptFeet of subsets) {
         const released = planted.filter((foot) => !keptFeet.includes(foot));
@@ -169,16 +176,15 @@
         for (const foot of released) contacts[foot] = null;
         const pose = poseFor(contacts, current);
         if (!feasible(pose)) { invalidTransitions++; continue; }
-        const kept = [other, ...keptFeet].map((l) => {
-          const p = lookup(current.contacts[l]);
-          return { limb: l, point: pointOf(p), cap: l.endsWith('Hand') ? handCap(p, shoulderOf(pose, l)) : null };
-        });
+        const kept = stanceOf(current.contacts, pose, [limb, ...released]);
         const screen = Dynamics.screen({ overhangDeg, launch, kept,
           target: { limb, point: pointOf(target.position), cap: handCap(target.position, shoulderOf(pose, limb)) } });
         if (!screen.ok || screen.flightDistance < MIN_FLIGHT) { invalidTransitions++; continue; }
         const diag = pose.diagnostics;
         const torsoMove = Math.hypot(pose.torso.x - current.pose.torso.x, pose.torso.y - current.pose.torso.y);
-        const bonus = weights.dynamicBonus * Math.min(1, movement / 36);
+        // The style's bonus is for throws off the feet; a campus throw from
+        // a hang is a last resort.
+        const bonus = planted.length ? weights.dynamicBonus * Math.min(1, movement / 36) : 0;
         const movementQualityPenalty = weights.dynamicDemand * screen.demand + weights.feetCut * released.length - bonus;
         const visited = new Set(current.visited);
         if (target.role !== 5) visited.add(id);
@@ -188,7 +194,7 @@
           // Static support does not apply: the throw and catch are costed
           // by the dynamic screen instead.
           g: current.g + weights.movement * (1 + movement / 52) + weights.effort * torsoMove / 90 + weights.reach * diag.maxReachViolation + weights.awkwardness * diag.maxAngleViolationDeg + .055 * diag.articulationCost + (diag.holdDirectionCost || 0) * 0.5 + (diag.handDifficultyCost || 0) * 0.1 + (diag.handGripCost || 0) * 0.15 + repeatsLimb + movementQualityPenalty,
-          path: [...current.path, { limb, label: labels[limb], movementType: keptFeet.length ? 'dyno, one foot on' : 'dyno, feet cut',
+          path: [...current.path, { limb, label: labels[limb], movementType: !planted.length ? 'campus' : keptFeet.length ? 'dyno, one foot on' : 'dyno, feet cut',
             movementDistance: movement, stepRise: target.position.y - oldPosition.y, releaseSupportDistance: null, dynamicDemand: screen.demand, pullTransition: 0,
             movementQualityPenalty, id: target.id, role: target.role, contacts, pose, diagnostics: diag,
             dynamic: { kept: [other, ...keptFeet], released: [limb, ...released], screen } }],
@@ -254,8 +260,6 @@
           // the standing foot may not move (that would be a hop). A flag only
           // carries hand moves, until the flagged foot steps back on.
           if (!isHand && current.contacts[limb] != null && current.contacts[otherFoot] == null) continue;
-          // With both feet cut loose (after a dyno) the feet go back on; from
-          // the hang a hand only matches or takes the finish.
           const feetOff = current.contacts.leftFoot == null && current.contacts.rightFoot == null;
           for (const target of [...(isHand ? handholds : footTargets), ...(mayFlag ? [null] : [])]) {
             const flag = target == null;
@@ -272,9 +276,8 @@
             if (occupiedBy.length && !canMatch) continue;
             const middleMatch = isHand && canMatch && target.role === 6;
             if (middleMatch && target.position.gripPatch?.canMatch === false) continue;
-            if (isHand && feetOff && !canMatch && target.role !== 7) continue;
             const repeatsLimb = current.path.at(-1)?.limb === limb ? weights.repeatLimb : 0;
-            if (dyno && isHand && !canMatch && !feetOff) for (const next of dynamicTransitions(current, limb, target, depth, repeatsLimb)) commit(next);
+            if (dyno && isHand && !canMatch) for (const next of dynamicTransitions(current, limb, target, depth, repeatsLimb)) commit(next);
             const contacts = { ...current.contacts, [limb]: id };
             if (!flag && otherLimbs.some((other, i) => support[i] && distance(target.position, support[i]) >
               maxSpan[Number(!isHand) + Number(other.endsWith('Foot'))])) { invalidTransitions++; continue; }
@@ -284,6 +287,24 @@
             // Filter only grossly unreachable positions; softer elbow and
             // support penalties remain searchable and visible in diagnostics.
             if (!feasible(pose)) { invalidTransitions++; continue; }
+            // Short of both feet (a flag, a foot left off by a throw, a hang)
+            // the support polygon says little: the limbs left on must hold the
+            // body, at rest, from the start of this hand's move to its end.
+            // An arm holds the body but cannot pull it up: hanging from one
+            // hand, the CoM hangs plumb at full reach below it and the free
+            // hand reaches only from there (farther is a campus throw).
+            let holdDemand = 0;
+            if (isHand && !(current.contacts.leftFoot != null && current.contacts.rightFoot != null)) {
+              const release = stanceOf(current.contacts, current.pose, [limb]);
+              if (release.length === 1) {
+                const hang = release[0].point.map((x, i) => x + armReach * gravity[i]);
+                if (Math.hypot(...pointOf(target.position).map((x, i) => x - hang[i])) > armReach + 1) { invalidTransitions++; continue; }
+                holdDemand = Dynamics.holdDemand(release, hang, overhangDeg);
+              } else {
+                holdDemand = Math.max(...[current.pose, pose].map((p) => Dynamics.holdDemand(release, comOf(p), overhangDeg)));
+              }
+              if (holdDemand > 1) { invalidTransitions++; continue; }
+            }
             const visited = new Set(current.visited);
             if (isHand && target.role !== 5) visited.add(id);
             // A flagged foot's position is its hip in the planner's pose.
@@ -361,7 +382,7 @@
               sequenceBias -= .46 * Math.min(1, movement / 30);
             }
             const flaggedPenalty = bothFeet ? 0 : weights.flagged;
-            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + crossedFeetPenalty + flaggedPenalty + sequenceBias + .36 * pullTransition;
+            const movementQualityPenalty = crossPenalty + highFootPenalty + lungeBias + supportPenalty + stancePenalty + crossedFeetPenalty + flaggedPenalty + sequenceBias + .36 * pullTransition + weights.holdDemand * holdDemand;
             const next = {
               contacts, initialContacts: current.initialContacts, initialPose: current.initialPose, visited, pose, depth: depth + 1,
               matched: current.matched || middleMatch,

@@ -102,6 +102,11 @@
     return share + 4 * Math.max(0, norm(sub(total, force)) - 0.05);
   }
 
+  // Can `contacts` hold a CoM at `com` at rest? The same limb cones and caps
+  // as a throw's drive; above 1 the stance cannot be held statically.
+  const holdDemand = (contacts, com, overhangDeg) =>
+    forceDemand(contacts, com, gravityVector(overhangDeg).map((x) => -x), FOOT_DRIVE_CAP);
+
   /* Planner screen.
      spec = { launch: { com, contacts: [{ limb, point, cap? }] }, kept: [{ limb, point, cap? }],
               target: { limb, point, cap }, overhangDeg }
@@ -547,5 +552,5 @@
       acceleration: iv.acceleration.slice(), forces: iv.forces,
     };
   }
-  return { G, MIN_COM_DEPTH, COM_ABOVE_PELVIS, gravityVector, reachLimits, screen, optimizeMove, optimizeMoveSteps, sample, PHASES };
+  return { G, MIN_COM_DEPTH, COM_ABOVE_PELVIS, gravityVector, reachLimits, holdDemand, screen, optimizeMove, optimizeMoveSteps, sample, PHASES };
 });

@@ -515,7 +515,8 @@
         const settled = yield* freshStance(step.contacts, step.pose.torso, placements, overhangDeg);
         const move = yield* Dynamics.optimizeMoveSteps(trajectorySpec(step, contacts, launch.v, settled.v, placements, overhangDeg),
           { budget: VERIFY_BUDGET.trajectory });
-        verdicts.push({ index, ok: move.ok && move.maxCapacityShare <= VERIFY_MAX_SHARE, reasons: move.reasons });
+        const reserve = move.maxCapacityShare <= VERIFY_MAX_SHARE;
+        verdicts.push({ index, ok: move.ok && reserve, reasons: [...move.reasons, ...(reserve ? [] : ['too little grip strength in reserve'])] });
       }
       contacts = step.contacts;
       torso = step.pose.torso;
