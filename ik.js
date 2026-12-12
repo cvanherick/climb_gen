@@ -137,7 +137,12 @@
         z: (toe.z || 0) + along * sinPitch + normal * cosPitch,
       };
     };
-    return { ankle: offset(body.footLength * 0.6, 1.5, 0.8), heel: offset(body.footLength, 0, 0) };
+    const ball = offset(body.footLength*.26,.43,.20);
+    const angle=(torso.space?.overhangDeg??40)*RAD;
+    const up=[0,Math.cos(angle),-Math.sin(angle)];
+    const drop=dot(vector(toe,ball),up);
+    return { ankle: offset(body.footLength * 0.6, 1.5, 0.8), heel: offset(body.footLength, 0, 0),
+      ball:addScaled(ball,up,Math.max(0,.60-drop)) };
   }
   function bodyHead(torso,body,motion) {
     const pitch=torso.space?.pitch||0;
@@ -770,9 +775,11 @@
     const splay=(1-grip)*digit.spread*.22;
     const spread=thumb ? digit.spread : digit.spread*Math.min(1,width/2.1);
     const base=addScaled(addScaled(hand,palm,thumb?-1.0:-.57),across,sign*(spread+splay));
-    const opposition=thumb ? sign*(.48-.27*grip) : -sign*splay;
+    const opposition=thumb ? sign*(.33-.58*grip) : -sign*splay;
     const forward=unit(palm.map((p,i)=>p+opposition*across[i]));
     const inwardAxis=unit(inward.map((p,i)=>p-dot(inward,forward)*forward[i]));
+    const engaged=clamp((grip-.15)/.35,0,1);
+    if(surface?.heightAt && engaged>0)base.z+=engaged*Math.max(0,surface.heightAt(base.x,base.y)+.23-base.z);
     const chain=[base], solution=[];
     let curl=0;
     for (const [joint,fraction] of digit.fractions.entries()) {
@@ -781,17 +788,32 @@
       const next=angle=>addScaled(at,forward.map((p,i)=>p*Math.cos(angle)+inwardAxis[i]*Math.sin(angle)),length);
       let angle=curl+angles[joint]*RAD;
       const surfaceFloor=surface && grip>.55 ? Math.max(.07,hand.z-surface.depth*.62-surface.recess) : .07;
-      const floor=board ? Math.min(at.z,surfaceFloor) : -Infinity;
-      if(next(angle).z<floor && next(curl).z>=floor) {
-        // Reduce only this joint's curl at a surface. Segment lengths and
-        // the base on the palm remain invariant as the finger opens.
-        let clear=curl,blocked=angle;
-        for(let i=0;i<8;i++) {
-          const middle=(clear+blocked)/2;
-          if(next(middle).z>=floor)clear=middle;
-          else blocked=middle;
+      const clears=nextAngle=>{
+        if(!board)return true;
+        const point=next(nextAngle);
+        if(!surface?.heightAt || engaged===0)return point.z>=Math.min(at.z,surfaceFloor);
+        return [.4,.72,1].every(t=>{
+          const probe=addScaled(at,vector(at,point),t);
+          return probe.z>=engaged*(surface.heightAt(probe.x,probe.y)+.1);
+        });
+      };
+      // Start from the tightest allowed extension if a straight digit would
+      // still clip the hold. DIP extension stays within the joint limit.
+      const min=curl+(joint===2 && !thumb ? -17*RAD : 0);
+      if(!clears(angle)) {
+        if(clears(min)) {
+          // Reduce only this joint's curl at a surface. Segment lengths and
+          // the base on the palm remain invariant as the finger opens.
+          let clear=min,blocked=angle;
+          for(let i=0;i<8;i++) {
+            const middle=(clear+blocked)/2;
+            if(clears(middle))clear=middle;
+            else blocked=middle;
+          }
+          angle=clear;
+        } else if(surface?.heightAt && engaged>0) {
+          angle=min;
         }
-        angle=clear;
       }
       solution.push((angle-curl)*DEG);
       chain.push(next(angle));
@@ -836,16 +858,17 @@
       if (toe && knee) {
         const angle = (pose.torso.hipTheta || 0) + sign * 0.22;
         let heel = { x: toe.x - sign * Math.cos(angle) * body.footLength, y: toe.y - 0.2 };
-        let ankle;
+        let ankle,ball;
         if (pose.depth) {
           const shoe = shoeAt({ ...toe, z: pose.depth[side + 'Foot'] }, pose.torso, body, sign);
           pose.depth[side + 'Heel'] = shoe.heel.z;
           pose.depth[side + 'Ankle'] = shoe.ankle.z;
+          ball=shoe.ball;
           heel = { x: shoe.heel.x, y: shoe.heel.y };
           ankle = { x: shoe.ankle.x, y: shoe.ankle.y };
         } else ankle = limbTarget(side + 'Foot', toe, pose.torso, body);
         pose.points[side + 'Ankle'] = ankle; pose.points[side + 'Heel'] = heel; pose.points[side + 'Toe'] = { ...toe };
-        pose.feet[side] = { ankle, heel, toe, knee };
+        pose.feet[side] = { ankle, heel, toe, knee, ball };
       }
     }
   }
@@ -1172,6 +1195,8 @@
     if (!pose?.depth || !pose.points?.pelvis) return null;
     const overhangDeg = options.overhangDeg ?? 40, wallAngle = overhangDeg * RAD;
     const gravity = [0, -Math.cos(wallAngle), Math.sin(wallAngle)];
+    const reaction = options.requiredReaction ?? gravity.map(value=>-value);
+    const effectiveGravity = reaction.map(value=>-value);
     const P = key => pose.points[key] ? [pose.points[key].x, pose.points[key].y, pose.depth[key] ?? 0] : null;
     const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
@@ -1316,7 +1341,7 @@
     for (const joint of joints) {
       let gravityTorque = [0, 0, 0];
       for (const seg of joint.segments) {
-        const t = cross(sub(seg.at, joint.at), gravity);
+        const t = cross(sub(seg.at, joint.at), effectiveGravity);
         gravityTorque = [gravityTorque[0] + t[0] * seg.mass, gravityTorque[1] + t[1] * seg.mass, gravityTorque[2] + t[2] * seg.mass];
       }
       const scale = 1 / JOINT_CAPACITY[joint.type];
@@ -1326,7 +1351,7 @@
     const A = new Float64Array(rows * count), rayOf = new Float64Array(count * 3), momentOf = new Float64Array(count * 3), owner = new Int32Array(count);
     const extra = new Float64Array(count); // per-direction cost (gaston)
     const target = new Float64Array(rows);
-    target[0] = -EQ * gravity[0]; target[1] = -EQ * gravity[1]; target[2] = -EQ * gravity[2];
+    target[0] = EQ * reaction[0]; target[1] = EQ * reaction[1]; target[2] = EQ * reaction[2];
     jointAxes.forEach((row, i) => { target[6 + i] = -row.scale * row.gravity; });
     let k = 0;
     for (const [ci, contact] of contacts.entries()) {

@@ -126,6 +126,7 @@
   function drawBoard(route = null, activeStep = -1, figure = null) {
     $('focus-climber').disabled = !figure;
     $('focus-hand').disabled = !figure;
+    $('focus-foot').disabled = !figure;
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
       const show=$('board-3d-forces').checked;
@@ -182,15 +183,16 @@
   $('board-3d-tools').addEventListener('click', event => {
     const action = event.target.closest('[data-camera]')?.dataset.camera;
     if (action === 'climber' && currentPose) spatialView.focus(currentPose.points.neck, 115, currentPose.depth?.neck);
-    else if(action==='hand' && currentPose) {
+    else if((action==='hand' || action==='foot') && currentPose) {
       if(!betaPaused)$('playback-toggle').click();
       const {movingLimb,airborne}=currentPose.motion || {};
-      const preferred=movingLimb?.endsWith('Hand') ? movingLimb : 'rightHand';
-      const other=preferred==='leftHand' ? 'rightHand' : 'leftHand';
+      const part=action==='hand'?'Hand':'Foot';
+      const preferred=movingLimb?.endsWith(part) ? movingLimb : 'right'+part;
+      const other=preferred.startsWith('left') ? 'right'+part : 'left'+part;
       const inFlight=airborne && preferred===movingLimb;
       const otherPlanted=currentPose.contactIds?.[preferred]==null && currentPose.contactIds?.[other]!=null;
       const limb=inFlight || otherPlanted ? other : preferred;
-      spatialView.focusGrip(currentPose,limb);
+      spatialView.focusContact(currentPose,limb);
     }
     else if (action === 'closer' || action === 'farther') spatialView.zoom(action === 'closer' ? 0.86 : 1.16);
     else if (action) spatialView.preset(action);
@@ -282,7 +284,7 @@
         maxExpanded: 420, beamWidth: 24, maxDepth: 26, style: climbStyle, movementIntent: variant.source.movementIntent,
         allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: variant.source.cruxHolds,
       }), {
-        maxChecks: 7, styleCandidates: 2, refineFeet: true,
+        maxChecks: climbStyle==='dynamic' ? 10 : 7, styleCandidates: 2, refineFeet: true,
         assessMotion: plan => plan.steps.some(step => step.id == null)
           ? null : ClimbGenAnimation.create(plan, anchors, { probe: true }),
         onProgress: (attempt, total) => {
@@ -313,7 +315,7 @@
       ? (problem.movementFit >= .35 ? `Movement · ${intent}` : `Setting target · ${intent}`)
       : (problem.styleMatched ? style.label : `Closest fit for ${style.label.toLowerCase()}`);
     $('beta-note').textContent = problem.style === 'dynamic'
-      ? 'The replay models the reach with planted support. A real dyno can use momentum and release contacts.'
+      ? `${problem.holds.length} holds · Dynamic replay tests launch and foot cuts. Static checks controlled alternatives.`
       : 'Suggested beta for one modeled climber.';
     $('beta-details').hidden = true;
     $('beta-button').disabled = false;
@@ -582,6 +584,16 @@
         timelines.set(plan,replays);
       }
       betaTimeline = replays.get(style);
+      if (style==='dynamic') {
+        const estimate=betaTimeline.segments.find(segment=>segment.dynoDemand)?.dynoDemand;
+        const note=$('playback-style-note');
+        note.hidden=!estimate;
+        if(estimate) {
+          const [low,high]=estimate.catchBW.map(bw=>Math.round(bw*10)*10);
+          const balance = estimate.pushSupported && estimate.catchSupported ? '' : ' Contact capacity uncertain.';
+          note.textContent=`Modeled dyno · ${Math.round(estimate.seconds*1000)} ms airborne · average catch demand ${low}–${high}% bodyweight across contacts.${balance}`;
+        }
+      }
       betaClock.reset(betaTimeline.segments[startIndex]?.start || 0);
     }
     if($('tb2-view').hidden)return;

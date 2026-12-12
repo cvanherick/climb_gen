@@ -49,6 +49,34 @@
     if(typed && Object.hasOwn(reliefBands,typed))return typed;
     return photoRelief[hold.difficulty?.shape] ?? (hold.difficulty?.handTier>=2 && hold.set==='Wood' ? 'edge' : 'sloper');
   }
+  const reliefCenter = kind => kind==='pocket' ? .50 : kind==='jug' ? .82 : 1;
+  function surfaceHeight(hold,spec,kind) {
+    const outline=spec.silhouette??spec.outline;
+    const profile=[...reliefBands[kind],[0,reliefCenter(kind)]];
+    return (x,y)=>{
+      const px=x-hold.x,py=y-hold.y,radius=Math.hypot(px,py);
+      if(radius<1e-6)return spec.depth*reliefCenter(kind);
+      const dx=px/radius,dy=py/radius;
+      let perimeter=0;
+      for(let i=0;i<outline.length;i++) {
+        const [ax,ay]=outline[i],[bx,by]=outline[(i+1)%outline.length];
+        const ex=bx-ax,ey=by-ay;
+        const denom=dx*ey-dy*ex;
+        if(Math.abs(denom)<1e-7)continue;
+        const edge=(ax*dy-ay*dx)/denom;
+        if(edge>=0 && edge<=1)perimeter=Math.max(perimeter,(ax*ey-ay*ex)/denom);
+      }
+      if(!perimeter)return 0;
+      const ratio=radius/perimeter;
+      let height=0;
+      for(let i=1;i<profile.length;i++) {
+        const [a,z0]=profile[i-1],[b,z1]=profile[i];
+        if(ratio<Math.min(a,b) || ratio>Math.max(a,b))continue;
+        height=Math.max(height,a===b ? Math.max(z0,z1) : z0+(z1-z0)*(ratio-a)/(b-a));
+      }
+      return spec.depth*height;
+    };
+  }
 
   function gripPatch(hold,spec) {
     if (!spec?.outline?.length) return null;
@@ -74,7 +102,7 @@
     const kind=surfaceStyle(hold);
     const recess={jug:.16,pocket:.42,pinch:.04,edge:.025,sloper:0,foot:0}[kind];
     return { x:hold.x+center[0], y:hold.y+center[1], z:spec.depth, width, reviewed:Boolean(reviewed),
-      surface:{kind,depth:spec.depth,lipDirection:toward,recess:spec.depth*recess,source:'estimated-relief'},
+      surface:{kind,depth:spec.depth,lipDirection:toward,recess:spec.depth*recess,source:'estimated-relief',heightAt:surfaceHeight(hold,spec,kind)},
       canMatch: width >= 3.7 && hold.profile?.kind !== 'foot' && hold.profile?.gripType !== 'pocket',
       hands: Object.fromEntries([['leftHand', -1], ['rightHand', 1]].map(([limb, side]) => {
         const p = add(anchor, scale(across, side * halfSpan));
@@ -209,8 +237,7 @@
         mesh.quad(...corners.map(c => c.point), color, corners.map(c => c.normal), material);
       }
       const a = rings.at(-1)[i], b = rings.at(-1)[next];
-      const centerHeight=kind==='pocket' ? .50 : kind==='jug' ? .82 : 1;
-      mesh.triangle(a.point, b.point, [hold.x, hold.y, spec.depth*centerHeight], color, [a.normal, b.normal, [0, 0, 1]], material);
+      mesh.triangle(a.point, b.point, [hold.x, hold.y, spec.depth*reliefCenter(kind)], color, [a.normal, b.normal, [0, 0, 1]], material);
     }
   }
 
@@ -283,7 +310,7 @@
     };
   }
 
-  function climberMesh(pose) {
+  function climberMesh(pose,detailLimb=null) {
     const mesh = new Mesh();
     if (!pose) return mesh;
     const p = key => [pose.points[key].x, pose.points[key].y, pose.depth?.[key] || 0];
@@ -297,38 +324,52 @@
       const hip = p(side + 'Hip'), knee = p(side + 'Knee'), ankle = p(side + 'Ankle');
       const shoulder = p(side + 'Shoulder'), elbow = p(side + 'Elbow'), wrist = p(side + 'Wrist');
       const toe = p(side + 'Foot'), heel = p(side + 'Heel'), hand = p(side + 'Hand');
-      mesh.jointed(hip,knee,ankle,[[0,2.65,2.4],[.27,3.02,2.65],[.72,2.25,1.93],[1,1.67,1.52]],
-        [[0,1.67,1.52],[.31,1.85,1.93],[.72,1.28,1.25],[1,1.02,.99]],pants,back);
-      const shoeAxis = unit(sub(toe, heel)), instep = sub(ankle, heel);
-      const shoeTop = unit(sub(instep, scale(shoeAxis, dot(instep, shoeAxis))));
-      const wrap = [[0,1.05,.54],[.22,1.23,.74],[.63,1.41,.60],[.91,1.18,.40],[1,.61,.28]];
-      mesh.segment(heel, toe, wrap, rubber, shoeTop);
-      mesh.segment(add(heel, scale(shoeTop,.42)), mix(add(toe, scale(shoeTop,.19)), toe, .4),
-        [[0,1.02,.65],[.28,1.19,.85],[.67,1.36,.53],[1,.49,.20]], shoeUpper, shoeTop);
-      mesh.jointed(shoulder,elbow,wrist,[[0,1.97,1.87],[.23,2.19,1.88],[.65,1.65,1.60],[1,1.25,1.17]],
-        [[0,1.25,1.17],[.3,1.50,1.20],[.75,.94,.86],[1,.67,.53]],skin,back);
-      const palmNormal = pose.handFrames?.[side + 'Hand']?.n || back;
-      mesh.segment(wrist, hand, [[0,.69,.56],[.45,.98,.43],[.82,.91,.41],[1,.68,.36]], skin, palmNormal);
-      for (const [digit,chain] of (pose.hands?.[side]?.fingers || []).entries()) {
-        const radius=digit===0 ? .25 : digit===4 ? .16 : .2;
-        for (let i = 1; i < chain.length; i++) {
-          const from = chain[i-1], to = chain[i];
-          mesh.segment([from.x,from.y,from.z], [to.x,to.y,to.z], [[0,radius-i*.019],[1,radius-i*.025]], skin, palmNormal, 8);
-          if(i<chain.length-1)mesh.ellipsoid([to.x,to.y,to.z],Array(3).fill(radius-i*.022),skin,undefined,4,6);
+      if(!detailLimb || detailLimb===side+'Foot') {
+        if(!detailLimb)mesh.jointed(hip,knee,ankle,[[0,2.65,2.4],[.27,3.02,2.65],[.72,2.25,1.93],[1,1.67,1.52]],
+          [[0,1.67,1.52],[.31,1.85,1.93],[.72,1.28,1.25],[1,1.02,.99]],pants,back);
+        else mesh.segment(mix(ankle,knee,.32),ankle,[[0,1.15,1.12],[1,1.02,.99]],pants,back);
+        const shoeAxis = unit(sub(toe, heel)), instep = sub(ankle, heel);
+        const shoeTop = unit(sub(instep, scale(shoeAxis, dot(instep, shoeAxis))));
+        const metatarsal = pose.feet?.[side]?.ball;
+        const ball = metatarsal ? [metatarsal.x,metatarsal.y,metatarsal.z] : mix(heel,toe,.73);
+        const soleBack = [[0,1.05,.54],[.25,1.23,.74],[.68,1.41,.60],[1,1.18,.40]];
+        const soleFront = [[0,1.18,.40],[.55,1.02,.33],[1,.58,.19]];
+        mesh.jointed(heel,ball,toe,soleBack,soleFront,rubber,shoeTop,16);
+        mesh.segment(add(heel, scale(shoeTop,.42)), add(ball,scale(shoeTop,.19)),
+          [[0,1.02,.65],[.28,1.19,.85],[.67,1.36,.53],[1,.49,.20]], shoeUpper, shoeTop);
+        const strap = add(mix(heel,ball,.48),scale(shoeTop,.86));
+        mesh.ellipsoid(strap,[1.2,.32,.12],rubber,[unit(cross(shoeAxis,shoeTop)),shoeAxis,shoeTop],5,12);
+      }
+      if(!detailLimb || detailLimb===side+'Hand') {
+        if(!detailLimb)mesh.jointed(shoulder,elbow,wrist,[[0,1.97,1.87],[.23,2.19,1.88],[.65,1.65,1.60],[1,1.25,1.17]],
+          [[0,1.25,1.17],[.3,1.50,1.20],[.75,.94,.86],[1,.67,.53]],skin,back);
+        else mesh.segment(mix(wrist,elbow,.62),wrist,[[0,1.22,1.15],[1,.67,.53]],skin,back);
+        const palmNormal = pose.handFrames?.[side + 'Hand']?.n || back;
+        mesh.segment(wrist, hand, [[0,.69,.56],[.45,.98,.43],[.82,.91,.41],[1,.68,.36]], skin, palmNormal);
+        for (const [digit,chain] of (pose.hands?.[side]?.fingers || []).entries()) {
+          const radius=digit===0 ? .25 : digit===4 ? .16 : .2;
+          for (let i = 1; i < chain.length; i++) {
+            const from = chain[i-1], to = chain[i];
+            mesh.segment([from.x,from.y,from.z], [to.x,to.y,to.z], [[0,radius-i*.019],[1,radius-i*.025]], skin, palmNormal, 8);
+            if(i<chain.length-1)mesh.ellipsoid([to.x,to.y,to.z],Array(3).fill(radius-i*.022),skin,undefined,4,6);
+          }
+          const tip = chain.at(-1);
+          mesh.ellipsoid([tip.x,tip.y,tip.z],[.13,.13,.13], skin, undefined, 4, 6);
+          const last = chain.at(-2), end = [tip.x,tip.y,tip.z];
+          const along = unit(sub(end,[last.x,last.y,last.z]));
+          const top = pose.hands[side].digits?.[digit]?.dorsal;
+          if(top) {
+            const nail = add(add(end,scale(along,-.12)),scale(top,radius-.086));
+            mesh.ellipsoid(nail,[radius*.63,.145,.027],[.79,.61,.55],[unit(cross(along,top)),along,top],5,8);
+          }
         }
-        const tip = chain.at(-1);
-        mesh.ellipsoid([tip.x,tip.y,tip.z],[.13,.13,.13], skin, undefined, 4, 6);
-        const last = chain.at(-2), end = [tip.x,tip.y,tip.z];
-        const along = unit(sub(end,[last.x,last.y,last.z]));
-        const top = pose.hands[side].digits?.[digit]?.dorsal;
-        if(top) {
-          const nail = add(add(end,scale(along,-.12)),scale(top,radius-.086));
-          mesh.ellipsoid(nail,[radius*.63,.145,.027],[.79,.61,.55],[unit(cross(along,top)),along,top],5,8);
+        if(!detailLimb) {
+          mesh.ellipsoid(shoulder, [2.33,2.24,2.15], shirt);
+          mesh.segment(shoulder, mix(shoulder, elbow, .34), [[0,2.29,2.09],[.55,2.31,2.08],[1,1.96,1.84]], shirt, back);
         }
       }
-      mesh.ellipsoid(shoulder, [2.33,2.24,2.15], shirt);
-      mesh.segment(shoulder, mix(shoulder, elbow, .34), [[0,2.29,2.09],[.55,2.31,2.08],[1,1.96,1.84]], shirt, back);
     }
+    if(detailLimb)return mesh;
     const sides = 20;
     const torsoRings = [
       [-.13,.90,2.0,pants],[.02,1.07,2.77,pants],[.15,1.15,2.91,pants],
@@ -628,7 +669,7 @@
     const boardBuffer = buffer(), routeBuffer = buffer(), climberBuffer = buffer(), forceBuffer = buffer();
     upload(boardBuffer, boardMesh(placements, geometry), gl.STATIC_DRAW);
     const center = toWorld([0, 72, 0]);
-    let view, target, pose, route, activeId, balance, pending = 0;
+    let view, target, pose, route, activeId, balance, pending = 0, detailLimb=null, detailOffset=null;
     let routeDirty = true, poseDirty = true, forcesDirty = true;
     const pointers = new Map();
     function camera() {
@@ -656,7 +697,7 @@
           routeDirty = false;
         }
         if (poseDirty) {
-          upload(climberBuffer, climberMesh(pose), gl.DYNAMIC_DRAW);
+          upload(climberBuffer, climberMesh(pose,detailLimb), gl.DYNAMIC_DRAW);
           if (shadowsReady) paintShadows();
           poseDirty = false;
         }
@@ -672,7 +713,7 @@
         gl.uniform2f(uniforms.lens, focal * height / width, focal);
         attributes.forEach(attribute => gl.enableVertexAttribArray(attribute));
         paint(boardBuffer);
-        paint(routeBuffer);
+        if(!detailLimb)paint(routeBuffer);
         paint(climberBuffer);
         // Vectors are annotations. Display reactions even where their line
         // of action points through the wall face.
@@ -685,6 +726,8 @@
       });
     }
     function preset(name) {
+      if(detailLimb)poseDirty=true;
+      detailLimb=null;
       view = { ...defaultView };
       if (name === 'front') Object.assign(view, { yaw: 0, pitch: -.18 });
       if (name === 'side') Object.assign(view, { yaw: 1.3, pitch: .09, distance: 280 });
@@ -755,37 +798,42 @@
         redraw();
       },
       focus(point, distance = 62, depth = point.z ?? 0) {
+        if(detailLimb)poseDirty=true;
+        detailLimb=null;
         target = toWorld([point.x, point.y, depth]);
         view.distance = distance;
         redraw();
       },
-      focusGrip(figure, limb) {
+      focusContact(figure, limb) {
         const point = key => toWorld([figure.points[key].x, figure.points[key].y, figure.depth?.[key] || 0]);
-        const aim = point(limb);
-        const occluders = [['pelvis','neck',4],['neck','head',2.7]];
-        for (const side of ['left', 'right']) occluders.push(
-          [side+'Hip',side+'Knee',2.8], [side+'Knee',side+'Ankle',1.9], [side+'Ankle',side+'Foot',1.4],
-          [side+'Shoulder',side+'Elbow',2.2], [side+'Elbow',side+'Wrist',1.5]);
-        const samples = occluders.flatMap(([a,b,radius])=>{
-          if (!figure.points[a] || !figure.points[b]) return [];
-          const start=point(a), end=point(b);
-          return Array.from({length:9},(_,i)=>({offset:sub(mix(start,end,i/8),aim),radius}));
-        });
+        const hand = limb.endsWith('Hand') ? figure.hands?.[limb.startsWith('left')?'left':'right'] : null;
+        const pads = hand?.digits?.flatMap(digit=>digit.joints.slice(1).map(j=>toWorld([j.x,j.y,j.z]))) ?? [];
+        const centroid = pads.length ? scale(pads.reduce(add,[0,0,0]),1/pads.length) : point(limb);
+        const aim = mix(point(limb),centroid,.6);
+        const surface = figure.gripPatches?.[limb]?.surface;
+        const joint = limb.replace(/Hand|Foot$/, hand ? 'Wrist' : 'Ankle');
+        const limbAxis=unit(sub(point(joint),aim));
         let best = { cost: Infinity, yaw: defaultView.yaw, pitch: defaultView.pitch };
-        for (const yaw of [defaultView.yaw,-.47,0,.86,-.86,1.13,-1.13]) for (const pitch of [.21,-.12,.47,-.39]) {
+        for (const yaw of [defaultView.yaw,-.47,0,.86,-.86,1.24,-1.24]) for (const pitch of [.21,-.12,.47,-.39,-.63]) {
           const direction = orbitOffset(yaw,pitch);
-          if(dot(direction,toWorld([0,0,1]))<.32)continue;
+          if(dot(direction,toWorld([0,0,1]))<.24)continue;
           let cost=.07*Math.abs(yaw-view.yaw)+.10*Math.abs(pitch-view.pitch);
-          for(const {offset,radius} of samples) {
-            const distance=dot(offset,direction);
-            if(distance<1.6 || distance>25)continue;
-            const clearance=Math.hypot(...sub(offset,scale(direction,distance)));
-            cost+=Math.max(0,radius+.9-clearance)**2;
+          cost+=3*Math.max(0,dot(direction,limbAxis))**4;
+          if(surface?.heightAt) for(const pad of pads) {
+            const eye=add(aim,scale(direction,22));
+            const look=unit(sub(eye,pad));
+            for (const d of [.2,.55,1,1.8,2.6,3.5,5]) {
+              const [x,y,z]=fromWorld(add(pad,scale(look,d)));
+              if(surface.heightAt(x,y)>z+.08) {cost+=1.6;break;}
+            }
           }
           if(cost<best.cost)best={cost,yaw,pitch};
         }
         target=aim;
-        view={yaw:best.yaw,pitch:best.pitch,distance:25};
+        view={yaw:best.yaw,pitch:best.pitch,distance:22};
+        detailLimb=limb;
+        detailOffset=sub(aim,point(limb));
+        poseDirty=true;
         redraw();
       },
       update(nextRoute, nextActive, nextPose, nextBalance) {
@@ -797,6 +845,10 @@
         activeId = id;
         pose = nextPose;
         balance = nextBalance;
+        if(detailLimb && pose) {
+          const {x,y}=pose.points[detailLimb];
+          target=add(toWorld([x,y,pose.depth?.[detailLimb]??0]),detailOffset);
+        } else if(detailLimb) preset('reset');
         redraw();
       },
     };

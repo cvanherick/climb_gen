@@ -71,12 +71,21 @@
     return {release,catch:catchAt,duration};
   }
 
+  function launchOpportunity(plan,step) {
+    const i=plan.steps.indexOf(step);
+    const contacts=i>0 ? plan.steps[i-1].contacts : plan.initialContacts;
+    const other=step.limb==='leftHand'?'rightHand':'leftHand';
+    return Boolean(contacts?.[other]!=null && [contacts.leftFoot,contacts.rightFoot].some(id=>id!=null)
+      && step.stepRise>=12 && step.movementDistance>=21 &&
+      (step.movementType==='deadpoint-like' || step.dynamicDemand>=.36 || step.movementDistance>=26));
+  }
+
   function swingPlan(segment,feet,supportingAnchor) {
-    if(!segment.isHand || feet.some(foot=>!foot) || segment.intent.category==='match')return null;
+    if(!segment.isHand || !feet.some(Boolean) || segment.intent.category==='match')return null;
     const supportingHand=segment.side<0?'rightHand':'leftHand';
     if(segment.contacts[supportingHand]==null || segment.contacts[supportingHand]!==segment.step.contacts[supportingHand])return null;
     const dx=segment.to.x-segment.from.x,dy=segment.to.y-segment.from.y;
-    if(dy<3 || Math.hypot(dx,dy)<18 || Math.min(...feet.map(foot=>foot.y))<9)return null;
+    if(dy<3 || Math.hypot(dx,dy)<18 || Math.min(...feet.filter(Boolean).map(foot=>foot.y))<9)return null;
     if(!segment.dynamic && segment.step.movementType!=='deadpoint-like' && Math.hypot(dx,dy)<25)return null;
     const flight=supportingAnchor && segment.dynamic && dy>=24 && Math.abs(dx)<=28
       ? {limb:supportingHand,anchor:supportingAnchor,release:.53,regrip:.83} : null;
@@ -106,7 +115,7 @@
       lift=4*arcHeight*phase*(1-phase)*followThrough;
     }
     for(const [i,name] of ['leftFoot','rightFoot'].entries()) {
-      if(t<=plan.off[i] || t>=plan.on[i])continue;
+      if(!plan.feet[i] || t<=plan.off[i] || t>=plan.on[i])continue;
       const u=(t-plan.off[i])/(plan.on[i]-plan.off[i]);
       const envelope=Math.sin(Math.PI*u)**2;
       const foot=plan.feet[i], depth=foot.z||0;
@@ -132,6 +141,22 @@
     return {targets,body,x:clamp(plan.dx*.14,-3.5,3.5)*body,
       y:Math.cos(angle)*(rise-4.4*body),depth:(4.6+4.4*Math.sin(angle))*body-Math.sin(angle)*rise,
       bend:.14*crouch-.15*lift/5+.12*body,airborne,open,crouch};
+  }
+
+  // A centroidal flight estimate. The two endpoints are modeled COM poses;
+  // gravity determines the velocity change while no contacts carry load.
+  // Arrest time represents the unknown compliance of the catch, so the
+  // reported demand is a range of average net reactions in body weights.
+  function flightDemand(start,end,seconds,overhangDeg) {
+    if(seconds<.05)return null;
+    const angle=overhangDeg*Math.PI/180;
+    const gravity=[0,-9.80665*Math.cos(angle),9.80665*Math.sin(angle)];
+    const velocity=['x','y','z'].map((key,i)=>.0254*(end[key]-start[key])/seconds-.5*gravity[i]*seconds);
+    const arrival=velocity.map((v,i)=>v+gravity[i]*seconds);
+    const forces=(v,times,sign)=>times.map(time=>v.map((speed,i)=>(sign*speed/time-gravity[i])/9.80665));
+    const takeoff=forces(velocity,[.16,.30],1), catchForces=forces(arrival,[.12,.25],-1);
+    const range=vectors=>vectors.map(v=>Math.hypot(...v)).sort((a,b)=>a-b);
+    return {seconds,velocity,arrival,takeoff,catchForces,takeoffBW:range(takeoff),catchBW:range(catchForces)};
   }
 
   function frame(descriptor,reference,t,release,catchAt) {
@@ -171,5 +196,5 @@
     };
   }
 
-  return {describe,prior,retrieve,timing,frame,track,swingPlan,swingFrame};
+  return {describe,prior,retrieve,timing,frame,track,swingPlan,swingFrame,launchOpportunity,flightDemand};
 });

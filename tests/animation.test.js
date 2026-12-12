@@ -182,6 +182,9 @@ test('dynamic beta can leave all four holds and catch again, while static beta s
   const dynamic=Animation.create(plan,mounts,{footCuts:true});
   const jump=dynamic.segments.find(segment=>segment.swing?.flight);
   assert.ok(jump,'a steep upward move has a feasible all-limb release');
+  assert.ok(jump.dynoDemand.seconds>0 && jump.dynoDemand.catchBW[1]>=jump.dynoDemand.catchBW[0]);
+  assert.ok(jump.dynoDemand.catchBW.every(Number.isFinite));
+  assert.equal(typeof jump.dynoDemand.catchSupported,'boolean');
   const frames=Array.from({length:100},(_,i)=>dynamic.sample(jump.start+jump.duration*i/100));
   const airborne=frames.find(frame=>frame.phase==='all limbs airborne');
   const loading=frames.find(frame=>frame.phase==='load for takeoff');
@@ -192,6 +195,15 @@ test('dynamic beta can leave all four holds and catch again, while static beta s
   assert.ok(airborne.pose.diagnostics.footClearance>=IK.FOOT_BELOW_HEAD-.05);
   const caught=frames.find(frame=>frame.elapsed>airborne.elapsed && frame.pose.contactIds[jump.step.limb]===jump.step.contacts[jump.step.limb]);
   assert.ok(caught,'the reaching hand catches the planned hold');
+  const settled=dynamic.sample(jump.start+jump.duration-.01).pose;
+  for(const side of ['left','right']) {
+    const foot=settled.feet[side],limb=side+'Foot';
+    const toe=Board.toWorld([foot.toe.x,foot.toe.y,settled.depth[limb]]);
+    const ball=Board.toWorld([foot.ball.x,foot.ball.y,foot.ball.z]);
+    assert.ok(ball[1]>=toe[1]+.59,'the downturned toe is below the ball of the shoe');
+    const hold=mounts.get(String(settled.contactIds[limb]));
+    if(hold) assert.deepEqual([foot.toe.x,foot.toe.y,settled.depth[limb]],[hold.x,hold.y,hold.z]);
+  }
   const controlled=Animation.create(plan,mounts,{keyframes:dynamic.keyframes,footCuts:true,staticReplay:true});
   assert.ok(controlled.segments.every(segment=>!segment.swing));
   assert.equal(controlled.segments[jump.index].intent.technique,'controlled reach');
@@ -227,6 +239,16 @@ test('a hand reach shifts weight off the hand before release, and a foot lifts b
   assert.ok(timeline.keyframes.moves.every(m => m.settled.report.balanced), 'settled stances hold statically');
   assert.ok(airborne.motion.airborne && airborne.motion.grip < 0.5);
   assert.ok(airborne.depth.rightHand > depths.nextHand);
+  const closed=sample(reach,1).hands.right.digits;
+  const open=airborne.hands.right.digits;
+  assert.equal(closed.length,5);
+  for(const [i,digit] of closed.entries()) {
+    assert.ok(digit.angles.some((angle,j)=>angle>open[i].angles[j]+3),`${digit.name} actively curls after the catch`);
+    for(let j=1;j<digit.joints.length;j++) {
+      const length=chain=>Math.hypot(...['x','y','z'].map(axis=>chain[j][axis]-chain[j-1][axis]));
+      assert.ok(Math.abs(length(digit.joints)-length(open[i].joints))<1e-6);
+    }
+  }
   // The planted shoe keeps its toe on the hold while the hand moves.
   assert.deepEqual(airborne.points.rightFoot, wall.rf);
   assert.equal(airborne.depth.rightFoot, depths.rf);

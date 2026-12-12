@@ -6,6 +6,7 @@
 })(typeof globalThis === 'object' ? globalThis : this, (root) => {
   if (!root.ClimbGenHoldSpectrum && typeof require === 'function') require('./hold_spectrum');
   if (!root.CLIMBGEN_SETTING_DATA && typeof require === 'function') require('./data/tb2-setting-data');
+  if (!root.ClimbGenMotion && typeof require === 'function') require('./motion');
   const settingData = root.CLIMBGEN_SETTING_DATA;
   const learnedPool = root.CLIMBGEN_TRANSFORMER_POOL;
   const roles = { start: 5, hand: 6, finish: 7, foot: 8 };
@@ -25,13 +26,18 @@
     static: { label: 'Static', description: 'Shorter reaches from stable, supported positions.' },
     match: { label: 'Hand match', description: 'Bring both hands onto a roomy hold mid-climb, then release one to continue.',
       intent: 'hand match', seedStyles: ['static', 'any'] },
-    dynamic: { label: 'Dyno-like', description: 'A compact setup into one long reach and a positive catch.' },
+    dynamic: { label: 'Dyno', description: 'Five to seven holds with a launch, a long catch, and few places to keep your feet.' },
     traverse: { label: 'Traverse', description: 'Link sideways moves before climbing to the finish.', intent: 'rising traverse' },
     compression: { label: 'Compression', description: 'Bring the hands into opposition and support the squeeze with your feet.', intent: 'compression' },
     footwork: { label: 'Technical footwork', description: 'Place and load a higher foot before reaching.', intent: 'foot-led reach' },
     cross: { label: 'Cross-through', description: 'Reach one hand across the other through the crux.', intent: 'cross-through' },
     power: { label: 'Power', description: 'Link multiple big pulls from established footholds.', intent: 'power sequence' },
     sustained: { label: 'Sustained', description: 'Climb a longer sequence of similarly demanding moves.', intent: 'sustained sequence' },
+  };
+  const dynoPatterns = {
+    'change of direction': { beats: [[-4, 15], [13, 43], [5, 65]], crux: 1 },
+    'rising traverse': { beats: [[8, 14], [29, 38], [38, 61]], crux: 1 },
+    'setup and reach': { beats: [[5, 14], [12, 43], [16, 65]], crux: 1 },
   };
   // Offsets from the starting stance to the setup, crux and exit. Width,
   // height and handedness vary independently before choosing real holds.
@@ -282,7 +288,7 @@
     const middleHands = holds.filter(([, role]) => role === roles.hand);
     const finishes = holds.filter(([, role]) => role === roles.finish);
     const feet = holds.filter(([, role]) => role === roles.foot);
-    if (middleHands.length <= 3 && feet.length <= 2) return holds;
+    if (middleHands.length === 2 && fitsDynoHoldCount(holds)) return holds;
 
     const startPoints = starts.map(([id]) => placements.get(String(id))).filter(Boolean);
     const startCenter = {
@@ -294,8 +300,9 @@
       .sort((a, b) => Math.hypot(a.point.x - startCenter.x, a.point.y - startCenter.y) - Math.hypot(b.point.x - startCenter.x, b.point.y - startCenter.y))
       .slice(0, 2).map((item) => item.hold);
     const evaluateSubset = (subset) => {
-      const candidate = [...starts, ...subset, ...finishes, ...compactFeet];
-      if (!assess(candidate, placements).ok) return null;
+      const footLimit=7-starts.length-subset.length-finishes.length;
+      const candidate = [...starts, ...subset, ...finishes, ...compactFeet.slice(0,footLimit)];
+      if (!fitsDynoHoldCount(candidate) || !assess(candidate, placements, { variableLength: true, minVerticalSpan: 42 }).ok) return null;
       const points = subset.map(([id]) => placements.get(String(id))).filter(Boolean);
       let spread = 0;
       for (let i = 0; i < points.length; i++) for (let j = i + 1; j < points.length; j++) {
@@ -304,16 +311,21 @@
       return { candidate, spread };
     };
     let best = null;
-    const choose = (from, picked) => {
-      if (picked.length === 3) {
+    const choose = (from, picked, size) => {
+      if (picked.length === size) {
         const evaluated = evaluateSubset(picked);
         if (evaluated && (!best || evaluated.spread > best.spread)) best = evaluated;
         return;
       }
-      for (let i = from; i <= middleHands.length - (3 - picked.length); i++) choose(i + 1, [...picked, middleHands[i]]);
+      for (let i = from; i <= middleHands.length - (size - picked.length); i++) choose(i + 1, [...picked, middleHands[i]], size);
     };
-    choose(0, []);
+    choose(0, [], 2);
+    if (!best) choose(0, [], 3);
     return best?.candidate || null;
+  }
+  function fitsDynoHoldCount(holds) {
+    return holds.length >= 5 && holds.length <= 7 && holds.filter(([, role]) => role === roles.hand).length <= 3
+      && holds.filter(([, role]) => role === roles.foot).length <= 2;
   }
   function hasProgressingHandSequence(starts, hands, finish, maxReach, allowedSkips) {
     const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -425,7 +437,7 @@
       return items.at(-1);
     };
     function compose(grade, phrase, style, rng) {
-      const pool = holdPools.get(grade), pattern = patterns[phrase];
+      const pool = holdPools.get(grade), pattern = style === 'dynamic' ? dynoPatterns[phrase] ?? dynoPatterns['setup and reach'] : patterns[phrase];
       if (!pool || !pattern) return null;
       const tier = Number(grade.slice(1));
       const picked = new Set();
@@ -449,7 +461,7 @@
       const rise = Math.min((140 - origin.y) / pattern.beats.at(-1)[1], .85 + rng() * .33);
       const sway = (rng() - .5) * 16;
       const finishIndex = pattern.beats.length - 1;
-      const indexes = style === 'dynamic' ? [0, 1, 2, finishIndex] : [...pattern.beats.keys()];
+      const indexes = [...pattern.beats.keys()];
       const line = new Map();
       const stepReach = Math.min(36, 31 + tier * .8);
       let lastHand = 1;
@@ -460,6 +472,10 @@
         const point = choose(role, target, 21, p => {
           if (role === roles.finish && p.y < origin.y + 50) return false;
           if (role === roles.hand && p.y < origin.y + 6) return false;
+          if (style === 'dynamic' && index === pattern.crux) {
+            const launch = line.get(index - 1);
+            if (p.y - launch.y < 16 || distance(p, launch) < 24) return false;
+          }
           return hands.some(hand => distance(p, hand) <= stepReach);
         }, p => {
           if (style === 'dynamic' && index === pattern.crux && Number.isInteger(p.difficulty?.handTier)) {
@@ -486,7 +502,6 @@
         const approach = root.ClimbGenHoldSpectrum?.footDifficulty(p, { x: setup.x, y: setup.y - 10 });
         return approach?.known ? Math.max(.6, 1.6 - Math.abs(approach.tier - tier / 4) * .35) : 1;
       });
-      if (style === 'dynamic' && !high) return null;
       const second = style !== 'dynamic' ? choose(roles.foot, { x: origin.x + 10 * side, y: low.y + 1 }, 18,
         p => p.y <= Math.max(12, origin.y - 5)) : null;
       const exitToes = (style === 'footwork' || style === 'sustained' || (style === 'static' && rng() < .6))
@@ -515,9 +530,10 @@
         const exit = reaches[crux + 1]?.movementDistance ?? lengths[0];
         const demand = reaches[crux].dynamicDemand ?? 0;
         const control = clamp01(1 - (reaches[crux].pullTransition ?? 0));
-        return .24 * clamp01((lengths[0] - 23) / 24) + .20 * clamp01((lengths[0] - (lengths[1] ?? lengths[0])) / 20)
-          + .15 * clamp01((lengths[0] - Math.max(setup, exit)) / 20)
-          + .28 * clamp01(demand / .60) + .13 * (1 - catchTier / 3) * control;
+        const launch = root.ClimbGenMotion?.launchOpportunity(betaPlan, reaches[crux]);
+        return .19 * clamp01((lengths[0] - 23) / 20) + .14 * clamp01((lengths[0] - (lengths[1] ?? lengths[0])) / 18)
+          + .12 * clamp01((lengths[0] - Math.max(setup, exit)) / 18)
+          + .22 * clamp01(demand / .60) + .11 * (1 - catchTier / 3) * control + .22 * Number(Boolean(launch));
       }
       return .65 * mean(lengths.map(length => clamp01((54 - length) / 35)))
         + .35 * mean(reaches.map(step => clamp01(1 - (step.releaseSupportDistance ?? 12) / 30)));
@@ -562,7 +578,8 @@
       const rankedSignatures = new Set();
       function rank(holds, source, changed, line) {
         const key = handSignature(holds, mirror);
-        if (rankedSignatures.has(key) || !novel(holds, key, true, named) || !assess(holds, placements).ok) return;
+        const geometryOptions = style === 'dynamic' ? { variableLength: true, minVerticalSpan: 42 } : {};
+        if (rankedSignatures.has(key) || !novel(holds, key, true, named) || !assess(holds, placements, geometryOptions).ok) return;
         rankedSignatures.add(key);
         const evaluation = evaluator?.score(holds, placements, chosenGrade) || null;
         const repeat = recentOverlap(holds, named);
@@ -576,7 +593,7 @@
       if (composeLine) {
         for (let i = 0; i < 220 && ranked.length < rankAttempts; i++) {
           const line = compose(chosenGrade, phrase, style, rng);
-          if (!line || movementFit(line.ordered, phrase) < .28) continue;
+          if (!line || style !== 'dynamic' && movementFit(line.ordered, phrase) < .28) continue;
           rank(line.holds, { ...conditions, templateKind: 'composed', cruxHolds: line.crux }, line.holds.length, line.ordered);
         }
       }
@@ -714,12 +731,13 @@
       const modelCandidates = [];
       for (const record of config.modelCandidates ?? exportedCandidates(grade, style)) {
         if (!['rnn', 'diffusion', 'transformer', 'template'].includes(record.model) || !Array.isArray(record.holds)) continue;
-        const holds = record.holds;
+        const holds = style === 'dynamic' ? compactDynoHolds(record.holds, placements) : record.holds;
+        if (!holds) continue;
         if (holds.some(pair => !Array.isArray(pair) || pair.length !== 2
           || !placements.has(String(pair[0])) || !Object.values(roles).includes(pair[1]))
           || new Set(holds.map(([id]) => String(id))).size !== holds.length
-          || !assess(holds, placements, { variableLength: record.model === 'transformer' }).ok) continue;
-        if (style === 'dynamic' && (middleHolds(holds).length > 3 || holds.filter(([, role]) => role === roles.foot).length > 2)) continue;
+          || !assess(holds, placements, { variableLength: style === 'dynamic' || record.model === 'transformer' }).ok) continue;
+        if (style === 'dynamic' && !fitsDynoHoldCount(holds)) continue;
         if (style === 'match' && !matchFit(middleHolds(holds).map(id => placements.get(String(id))))) continue;
         const key = handSignature(holds, mirror);
         if (modelSignatures.has(key) || !novel(holds, key, false, named)) continue;

@@ -67,6 +67,9 @@ test('annotated grip types expose estimated recesses at the original scaled hold
   const bowl=Board.gripPatch(hold('pocket'),spec), edge=Board.gripPatch(hold('edge'),spec);
   assert.equal(bowl.z,1.75);
   assert.ok(bowl.surface.recess>edge.surface.recess);
+  assert.ok(bowl.surface.heightAt(12,45)<edge.surface.heightAt(12,45));
+  assert.equal(edge.surface.heightAt(17,45),0);
+  assert.ok(edge.surface.heightAt(13,45)>.9*spec.depth);
   assert.equal(bowl.surface.source,'estimated-relief');
   assert.equal(bowl.canMatch,false);
   const photographed=Board.gripPatch({x:12,y:45,difficulty:{shape:'24S'}},spec);

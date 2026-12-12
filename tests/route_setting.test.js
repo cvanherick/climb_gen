@@ -75,6 +75,7 @@ test('generated problems are new and keep a single setting intent and grade thro
   const route = await generator.generatePlayable({ grade: 'any', name: 'Pivot', style: 'dynamic' }, (candidate, attempt) => {
     requests.push(candidate.source);
     assert.ok(!library.has(candidate.signature));
+    assert.ok(candidate.holds.length>=5 && candidate.holds.length<=7);
     assert.ok(candidate.holds.filter(([, role]) => role === 6).length <= 3);
     assert.ok(candidate.holds.filter(([, role]) => role === 8).length <= 2);
     return { ok: attempt > 0, steps: [] };

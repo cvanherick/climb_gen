@@ -436,6 +436,22 @@
       for (const interval of intervals) segment.frameTimes.push(segment.frameTimes.at(-1) + interval);
       if(segment.intent)segment.centers=centers;
       segment.duration = segment.frameTimes.at(-1);
+      if(segment.swing?.flight) {
+        const releaseIndex=Math.round(segment.swing.flight.release*TIMING),catchIndex=Math.round(segment.catch*TIMING);
+        const seconds=(segment.frameTimes[catchIndex]-segment.frameTimes[releaseIndex])/1000;
+        const demand=Motion.flightDemand(centers[releaseIndex],centers[catchIndex],seconds,overhangDeg);
+        if(demand) {
+          const push=framePose(segment,segment.swing.off[0]-.025,true);
+          const catchPose=framePose(segment,segment.catch+.018,true);
+          catchPose.motion={...catchPose.motion,activation:1};
+          const check=(pose,vectors)=>vectors.some(requiredReaction=>{
+            const result=IK.contactEffort(pose,{overhangDeg,requiredReaction});
+            return result.forceResidual<.15 && result.torqueResidual<2 &&
+              result.contacts.every(contact=>contact.capacityShare==null || contact.capacityShare<1.25);
+          });
+          segment.dynoDemand={...demand,pushSupported:check(push,demand.takeoff),catchSupported:check(catchPose,demand.catchForces)};
+        }
+      }
       segments.push(segment);
       total += segment.duration;
       contacts = { ...step.contacts };
