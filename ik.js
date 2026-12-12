@@ -39,7 +39,7 @@
     hipRotation:[-25,40,-50,75],
     knee:[57,156,38,180], ankle:[-24,28,-55,42],
     spine:[0,28,0,46], neck:[0,18,0,45],
-    fingerMCP:[0,71,0,90], fingerPIP:[0,92,0,108], fingerDIP:[0,65,0,80],
+    fingerMCP:[0,71,0,90], fingerPIP:[0,92,0,108], fingerDIP:[-8,65,-18,80],
     // Forearm rotation from thumb-up neutral: + supination (palm toward the
     // biceps side), − pronation. Measured only by the physics pose solver.
     forearmRoll:[-60,70,-85,90],
@@ -98,10 +98,13 @@
     return { x: torso.x + offset[0] * c - offset[1] * s, y: torso.y + offset[0] * s + offset[1] * c };
   }
   function wristFlex(limb, contact, motion) {
-    const open = motion?.movingLimb===limb ? 1-(motion.grip??1) : 0;
+    const open = 1-motionGrip(motion,limb);
     const profile=contact?.profile;
     const sidePull=profile?.verified && !profile.unknown ? Math.abs(profile.pull?.x??0) : 0;
     return 11+sidePull*11+open*9;
+  }
+  function motionGrip(motion,limb) {
+    return clamp(motion?.handGrip?.[limb] ?? (motion?.movingLimb===limb ? motion.grip??1 : 1),0,1);
   }
   function lengths(limb, body, contact, motion) {
     const wrist= LIMBS[limb].kind==='arm' ? wristFlex(limb,contact,motion) : 0;
@@ -146,6 +149,20 @@
     const direction=torso.theta-tilt;
     const head=addScaled(neck,[-Math.sin(direction)*Math.cos(pitch),Math.cos(direction)*Math.cos(pitch),Math.sin(pitch)],offset);
     return {neck,head,tilt};
+  }
+  function spineJoints(pelvis,neck,hipRight,chestRight,motion) {
+    const up=unit(vector(pelvis,neck));
+    const transverse=hipRight.map((v,i)=>v+chestRight[i]);
+    const right=unit(transverse.map((v,i)=>v-up[i]*dot(transverse,up)));
+    const back=unit(cross(right,up));
+    const length=distance(pelvis,neck);
+    const flex=clamp(motion.spineFlex,-.25,.25);
+    const bend=clamp(motion.spineSide??0,-.15,.15);
+    const joint=(height,sagittal,lateral)=>addScaled(addScaled(addScaled(pelvis,up,height*length),back,sagittal*length),right,lateral*length);
+    return {
+      lumbar:joint(.31,.024+flex*.36,bend*.28),
+      thoracic:joint(.67,-.016+flex*.18,bend*.42),
+    };
   }
   function jointAngleDeg(a, b, d) {
     const cosine = Math.max(-1, Math.min(1, (a * a + b * b - d * d) / (2 * a * b)));
@@ -591,14 +608,14 @@
   }
   // A torso search can examine hundreds of poses on exactly the same holds.
   // Resolve those contacts and their support polygon once per stance.
-  function contactGeometry(contacts, placements, airborneLimb = null, spatial = false) {
+  function contactGeometry(contacts, placements, airborneLimb = null, spatial = false, freeLimbs = []) {
     const targets = [], anchors = [];
     for (const [limb, id] of Object.entries(contacts)) {
       if (id == null) continue;
       const point=lookup(placements,id);
       const target=spatial ? contactAnchor(limb,point) : point;
       targets.push({ limb, target });
-      if (target && limb !== airborneLimb) anchors.push({ x: target.x, y: target.y });
+      if (target && limb !== airborneLimb && !freeLimbs.includes(limb)) anchors.push({ x: target.x, y: target.y });
     }
     return { targets, hull: convexHull(anchors), count: anchors.length };
   }
@@ -727,10 +744,61 @@
     }
     return { torso, score: best };
   }
-  function digitAngles(digit,grip,width=4) {
+  const HAND_DIGITS = [
+    {name:'thumb',spread:-.83,length:.70,fractions:[.41,.34,.25],delay:-.13},
+    {name:'index',spread:-.52,length:.94,fractions:[.47,.32,.21],delay:.03},
+    {name:'middle',spread:-.17,length:1.04,fractions:[.47,.32,.21],delay:.11},
+    {name:'ring',spread:.20,length:.98,fractions:[.46,.32,.22],delay:.07},
+    {name:'little',spread:.55,length:.78,fractions:[.43,.32,.25],delay:-.08},
+  ];
+  function digitAngles(digit,grip,width,kind) {
     const small=clamp((3.5-width)/2.5,0,1);
-    return digit===0 ? [18+20*grip,15+21*grip,8+10*grip] :
-      [10+(41-20*small)*grip,9+(57+21*small)*grip,6+(27-12*small)*grip];
+    const close=clamp(grip+HAND_DIGITS[digit].delay*Math.sin(Math.PI*grip),0,1);
+    if(digit===0) {
+      const opposition=kind==='pinch' ? 1 : .45;
+      return [12+37*opposition*close,10+24*close,7+17*close];
+    }
+    const pocket=kind==='pocket' && (digit===1 || digit===4);
+    const edge=kind==='edge' || small>.35;
+    const power=pocket ? .46*close : close;
+    return [9+(35-16*small+digit*2)*close,8+(edge?76:kind==='jug'?64:49)*power,
+      5+(edge?-15:kind==='sloper'?13:24)*power];
+  }
+  function digitChain(digit,parameters) {
+    const {hand,palm,across,inward,sign,grip,width,surface,angles,scale,board}=parameters;
+    const thumb=digit.name==='thumb';
+    const splay=(1-grip)*digit.spread*.22;
+    const spread=thumb ? digit.spread : digit.spread*Math.min(1,width/2.1);
+    const base=addScaled(addScaled(hand,palm,thumb?-1.0:-.57),across,sign*(spread+splay));
+    const opposition=thumb ? sign*(.48-.27*grip) : -sign*splay;
+    const forward=unit(palm.map((p,i)=>p+opposition*across[i]));
+    const inwardAxis=unit(inward.map((p,i)=>p-dot(inward,forward)*forward[i]));
+    const chain=[base], solution=[];
+    let curl=0;
+    for (const [joint,fraction] of digit.fractions.entries()) {
+      const length=scale*digit.length*fraction;
+      const at=chain.at(-1);
+      const next=angle=>addScaled(at,forward.map((p,i)=>p*Math.cos(angle)+inwardAxis[i]*Math.sin(angle)),length);
+      let angle=curl+angles[joint]*RAD;
+      const surfaceFloor=surface && grip>.55 ? Math.max(.07,hand.z-surface.depth*.62-surface.recess) : .07;
+      const floor=board ? Math.min(at.z,surfaceFloor) : -Infinity;
+      if(next(angle).z<floor && next(curl).z>=floor) {
+        // Reduce only this joint's curl at a surface. Segment lengths and
+        // the base on the palm remain invariant as the finger opens.
+        let clear=curl,blocked=angle;
+        for(let i=0;i<8;i++) {
+          const middle=(clear+blocked)/2;
+          if(next(middle).z>=floor)clear=middle;
+          else blocked=middle;
+        }
+        angle=clear;
+      }
+      solution.push((angle-curl)*DEG);
+      chain.push(next(angle));
+      curl=angle;
+    }
+    const dorsal=forward.map((component,i)=>component*Math.sin(curl)-inwardAxis[i]*Math.cos(curl));
+    return {name:digit.name,joints:chain,angles:solution,dorsal};
   }
   function extremities(pose, body, motion, jointsOnly) {
     pose.hands = {}; pose.feet = {};
@@ -739,34 +807,31 @@
       const contact = pose.points[side + 'Hand'], elbow = pose.points[side + 'Elbow'];
       const toe = pose.points[side + 'Foot'], knee = pose.points[side + 'Knee'];
       if (contact && elbow) {
-        const grip = motion?.movingLimb === side + 'Hand' ? clamp(motion.grip??1,0,1) : 1;
+        const grip = motionGrip(motion,side+'Hand');
         const hand3d={...contact,z:pose.depth?.[side+'Hand']};
         const frame=pose.handFrames?.[side+'Hand'];
         const wrist = frame ? frame.wrist : twoBone({...elbow,z:pose.depth?.[side+'Elbow']},hand3d,body.lowerArm,body.palmLength,sign,-.72);
         pose.points[side + 'Wrist'] = {x:wrist.x,y:wrist.y};
         if (pose.depth) pose.depth[side + 'Wrist'] = wrist.z;
         const fingers = [];
-        const width=pose.gripPatches?.[side+'Hand']?.width;
-        const flexion=Array.from({length:5},(_,digit)=>digitAngles(digit,grip,width));
+        const patch=pose.gripPatches?.[side+'Hand'];
+        const width=patch?.width??4;
+        const kind=patch?.surface?.kind ?? contact.profile?.gripType;
+        const flexion=HAND_DIGITS.map((_,digit)=>digitAngles(digit,grip,width,kind));
+        const digits=[];
         if (!jointsOnly) {
           const palm=frame ? frame.u : unit(vector(wrist,hand3d));
           const across=frame ? unit(cross(frame.n,frame.u)) : unit(Math.hypot(palm[0],palm[1])>.001?[-palm[1],palm[0],0]:[1,0,0]);
           const inward=frame ? frame.n : unit(cross(across,palm));
-          for (const [digit,angles] of flexion.entries()) {
-            const spread=(digit-2)*(Math.min(.28,(width??3)/6)+(1-grip)*.12);
-            const base=addScaled(addScaled(hand3d,palm,-.56),across,spread);
-            const length=body.fingerLength*(digit===0?.7:digit===2?1:.86);
-            const chain=[base];
-            let angle=0;
-            for(const [i,fraction] of [.44,.33,.23].entries()) {
-              angle+=angles[i]*RAD;
-              const direction=palm.map((u,k)=>u*Math.cos(angle)+inward[k]*Math.sin(angle));
-              chain.push(addScaled(chain.at(-1),direction,length*fraction));
-            }
-            fingers.push(chain);
+          for (const [index,angles] of flexion.entries()) {
+            const digit=digitChain(HAND_DIGITS[index],{hand:hand3d,palm,across,inward,sign,grip,width,surface:patch?.surface,
+              angles,scale:body.fingerLength,board:Boolean(pose.depth)});
+            digits.push(digit);
+            fingers.push(digit.joints);
+            flexion[index]=digit.angles;
           }
         }
-        pose.hands[side] = { wrist, contact, fingers, flexion };
+        pose.hands[side] = { wrist, contact, fingers, flexion, digits };
       }
       if (toe && knee) {
         const angle = (pose.torso.hipTheta || 0) + sign * 0.22;
@@ -784,7 +849,7 @@
       }
     }
   }
-  function articulation(pose,headTilt,overhangDeg,skipFingers=false) {
+  function articulation(pose,headTilt,overhangDeg,skipFingers=false,motion=null) {
     const angles={}, outside={};
     let comfort=0;
     const add=(name,type,value)=>{
@@ -800,11 +865,15 @@
     const hipForward=unit(cross(up,hipRight));
     const down=up.map(x=>-x);
     const height=point=>point.y*Math.cos(overhangDeg*RAD)-(point.z||0)*Math.sin(overhangDeg*RAD);
-    let footClearance=Infinity,footAboveHip=-Infinity;
+    let footClearance=Infinity,footAboveHip=-Infinity,highFootViolation=0;
     // Spine bend between pelvis and chest. Whole-trunk pitch is not a spine
     // bend; the legacy stance still counts it so its numbers stay comparable.
     add('spine','spine', Math.hypot(pose.torso.theta-(pose.torso.hipTheta||0),
       (pose.torso.space?.chestYaw||0)-(pose.torso.space?.hipYaw||0),pose.physics?0:pose.torso.space?.pitch||0)*DEG);
+    if(pose.points.lumbar) {
+      add('lumbar','spine',angleBetween(vector(p('pelvis'),p('lumbar')),vector(p('lumbar'),p('thoracic'))));
+      add('thoracic','spine',angleBetween(vector(p('lumbar'),p('thoracic')),vector(p('thoracic'),p('neck'))));
+    }
     add('neck','neck',Math.abs(headTilt)*DEG);
     for(const side of ['left','right']) {
       const sign=side==='left'?-1:1;
@@ -839,16 +908,19 @@
         add(name('Knee'),'knee',angleBetween(vector(knee,hip),vector(knee,ankle)));
         const rotation=hipRotationDeg(hip,knee,ankle,hipRight,sign);
         if(rotation!=null) add(name('HipRotation'),'hipRotation',rotation);
-        // A high foot is stepped onto with the knee above it, not folded under.
-        const footHeight=height(toe),high=clamp((footHeight-height(hip)+8)/20,0,1);
-        if(false && high>0) comfort+=high*(Math.max(0,footHeight+1-height(knee))/5)**2;
+        // A high step needs room for the knee to lead the toe. An unsupported
+        // knee folded below the shoe does not get the elevated-foot allowance.
+        const footHeight=height(toe),high=toe.y-hip.y;
+        const kneeRoom=height(knee)-footHeight;
+        if(high>0 && motion?.technique)comfort+=clamp(high/5,0,1)*(Math.max(0,1-kneeRoom)/3)**2;
         add(name('Ankle'),'ankle',90-angleBetween(vector(ankle,knee),vector(heel,toe)));
         for(const part of [toe,heel,ankle]) footClearance=Math.min(footClearance,p('head').y-part.y,height(p('head'))-height(part));
-        // The foot never goes above the hip line (up the board).
         footAboveHip=Math.max(footAboveHip,toe.y-hip.y);
+        const allowance=5*clamp(kneeRoom/3,0,1);
+        highFootViolation=Math.max(highFootViolation,high-allowance);
       }
     }
-    return {angles,outside,comfort,footClearance,footAboveHip,maxViolation:Math.max(0,...Object.values(outside))};
+    return {angles,outside,comfort,footClearance,footAboveHip,highFootViolation,maxViolation:Math.max(0,...Object.values(outside))};
   }
   function constrainTorso(torso, geometry, body, space, motion, overhangDeg, pitchAdjustments = 2, physics = false) {
     const constrained = clampTorsoArticulation({ ...torso, space }, body, physics);
@@ -960,8 +1032,10 @@
       Math.max(-body.hipAngleLimit, Math.min(body.hipAngleLimit, requestedHip))));
     const space=torso.space;
     if (!space) return { ...torso, theta, hipTheta };
-    const hipYaw=clamp(space.hipYaw||0,-.3,.3);
-    const chestYaw=clamp(space.chestYaw||0,hipYaw-.25,hipYaw+.25);
+    const swivel=physics ? clamp(space.activeRotation||0,0,1) : 0;
+    const pelvisYawLimit=.3+.24*swivel, spineTwistLimit=.25+.15*swivel;
+    const hipYaw=clamp(space.hipYaw||0,-pelvisYawLimit,pelvisYawLimit);
+    const chestYaw=clamp(space.chestYaw||0,hipYaw-spineTwistLimit,hipYaw+spineTwistLimit);
     // Pitch is the whole trunk's lean relative to the wall, not a spine bend:
     // a body hanging plumb under a 40° overhang has pitch ≈ −0.70.
     if (physics) return { ...torso, theta, hipTheta, space:{...space,hipYaw,chestYaw,pitch:clamp(space.pitch||0,-1.1,.3)} };
@@ -998,7 +1072,11 @@
     // Approximate segment masses for a center-of-mass marker during playback.
     const m = SEGMENT_MASSES;
     add('pelvis', 'pelvis', m.pelvis);
-    add('pelvis', 'neck', m.trunk);
+    if(points.lumbar && points.thoracic) {
+      add('pelvis','lumbar',m.trunk*.31);
+      add('lumbar','thoracic',m.trunk*.36);
+      add('thoracic','neck',m.trunk*.33);
+    } else add('pelvis', 'neck', m.trunk);
     add('head', 'head', m.head);
     for (const side of ['left', 'right']) {
       add(side + 'Hip', side + 'Knee', m.thigh);
@@ -1099,7 +1177,9 @@
     const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
     const com = options.centerOfMass ?? spatialCenterOfMass(pose.points, pose.depth);
     const center = [com.x, com.y, com.z];
-    const unloaded = new Set([options.unloaded, pose.motion?.airborne ? pose.motion.movingLimb : null, ...(pose.freeLimbs || [])].filter(Boolean));
+    const activation=pose.motion?.activation;
+    const movingLimb=pose.motion?.movingLimb;
+    const unloaded = new Set([options.unloaded, pose.motion?.airborne || activation===0 ? movingLimb : null, ...(pose.freeLimbs || [])].filter(Boolean));
     const m = SEGMENT_MASSES;
     const segment = (a, b, mass) => (P(a) && P(b) ? { at: mid(P(a), P(b)), mass } : null);
     // Segments beyond each joint (pelvis is the root).
@@ -1221,7 +1301,10 @@
       // friction moments), which keeps matched two-point stances from being
       // knife-edges. Costed as (moment / capacity)²; capacity in BW·in.
       if (!rays.length) continue; // nothing this limb can carry here
-      const momentCapacity = spec.kind === 'leg' ? 0.8 : 0.6;
+      const participation=limb===movingLimb && Number.isFinite(activation) ? Math.max(.04,activation) : 1;
+      const momentCapacity = (spec.kind === 'leg' ? 0.8 : 0.6)*participation;
+      weight/=participation**2;
+      if(Number.isFinite(cap))cap*=participation;
       contacts.push({ limb, origin, rays: rays.map(unit), rayExtra, weight, cap, momentCapacity, momentWeight: 1 / momentCapacity ** 2 });
     }
     // In-plane couples: they resist the "barn door" roll about a line of contacts.
@@ -1507,7 +1590,7 @@
     const requestedTorso = torso;
     const physics = Boolean(options.physics && options.space);
     const useGripPatches = Boolean(options.space || options.useGripPatches);
-    const geometry = contactGeometry(contacts, placements, motion?.airborne ? motion.movingLimb : null, useGripPatches);
+    const geometry = contactGeometry(contacts, placements, motion?.airborne ? motion.movingLimb : null, useGripPatches,motion?.freeLimbs);
     if (options.space) torso = constrainTorso(torso, geometry, body, options.space, motion, options.overhangDeg ?? 40, 2, physics);
     else torso = clampTorsoArticulation(torso, body);
     // The physics solver scores poses itself; skip the planner's torso score.
@@ -1543,6 +1626,7 @@
       },
     };
     if (torso.space) pose.depth = { pelvis: torso.space.depth };
+    if(motion?.freeLimbs?.length)pose.freeLimbs=[...motion.freeLimbs];
     if (physics) { pose.physics = true; pose.handFrames = {}; pose.bendVectors = {}; }
     const setPoint = (key, point) => {
       pose.points[key] = { x: point.x, y: point.y };
@@ -1559,10 +1643,14 @@
     setPoint('leftHip', rootFor('leftFoot', torso, body));
     setPoint('rightHip', rootFor('rightFoot', torso, body));
     const pelvisRight=unit(vector(rootFor('leftFoot',torso,body),rootFor('rightFoot',torso,body)));
-    const trunkUp=unit(vector({...pose.points.pelvis,z:pose.depth?.pelvis},neck));
-    const hipFrame={down:trunkUp.map(x=>-x),right:pelvisRight,forward:unit(cross(trunkUp,pelvisRight))};
-    const upperBody={head,neck,chest:addScaled(neck,trunkUp,-4.8)};
     const chestRight=unit(vector(leftShoulder,rightShoulder));
+    const pelvis={...pose.points.pelvis,z:pose.depth?.pelvis};
+    const spine=pose.depth && Number.isFinite(motion?.spineFlex) ? spineJoints(pelvis,neck,pelvisRight,chestRight,motion) : null;
+    if(spine) for(const [name,joint] of Object.entries(spine)) setPoint(name,joint);
+    const lowerUp=unit(vector(pelvis,spine?.lumbar??neck));
+    const upperUp=unit(vector(spine?.thoracic??pelvis,neck));
+    const hipFrame={down:lowerUp.map(x=>-x),right:pelvisRight,forward:unit(cross(lowerUp,pelvisRight))};
+    const upperBody={head,neck,chest:addScaled(neck,upperUp,-4.8)};
     let bodyCollision=0,minArmClearance=Infinity;
     let maxSegmentResidual = 0;
     for (const limb of Object.keys(LIMBS)) {
@@ -1605,7 +1693,7 @@
           : handFrame(hand, root, endpoint.profile);
         // An opening hand's palm axis eases toward the arm's line; its palm
         // normal relaxes toward neutral once the elbow is placed (below).
-        const grip = motion?.movingLimb === limb ? clamp(motion.grip ?? 1, 0, 1) : 1;
+        const grip = motionGrip(motion,limb);
         if (grip < 1) frame = { ...frame, u: blendFrames(handFrame(hand, root, null, true), frame, grip).u, closedU: frame.u, grip };
         else frame = { ...frame, grip: 1 };
         [a, b] = [body.upperArm, body.lowerArm];
@@ -1677,7 +1765,7 @@
     }
     pose.diagnostics.maxSegmentResidual = maxSegmentResidual;
     extremities(pose, body, motion, options.jointsOnly);
-    const joints=articulation(pose,tilt,options.overhangDeg??40,Boolean(options.jointsOnly && physics));
+    const joints=articulation(pose,tilt,options.overhangDeg??40,Boolean(options.jointsOnly && physics),motion);
     pose.diagnostics.jointAnglesDeg=joints.angles;
     pose.diagnostics.jointViolationsDeg=joints.outside;
     pose.diagnostics.articulationCost=joints.comfort;
@@ -1686,6 +1774,7 @@
     pose.diagnostics.minArmClearance=minArmClearance;
     pose.diagnostics.footClearance=joints.footClearance;
     pose.diagnostics.footAboveHip=joints.footAboveHip;
+    pose.diagnostics.highFootViolation=joints.highFootViolation;
     pose.diagnostics.maxAngleViolationDeg=joints.maxViolation;
     pose.diagnostics.kinematic = pose.diagnostics.reachable && maxSegmentResidual < 0.1
       && joints.maxViolation<.1 && joints.footClearance>=FOOT_BELOW_HEAD-.001 && minArmClearance>=-.1;

@@ -90,7 +90,10 @@
       :ClimbGenIK.forceRanges(figure,balance);
     const status=$('hold-load-status');
     status.textContent=estimate ? (figure.motion?.airborne?'Static estimate during limb movement':'Estimated static load') :
-      figure?'No reliable load estimate for this frame.':'Reveal beta to see load estimates.';
+      figure?.motion?.unsupported ? 'All limbs airborne. No hold loads.' :
+      figure?.motion?.swinging ? 'Dynamic swing. Static load estimates are unavailable here.' :
+      figure?.motion?.rapid ? 'Rapid body movement. Static load estimates are unavailable here.' :
+        figure?'No reliable load estimate for this frame.':'Reveal beta to see load estimates.';
     const rows=$('hold-load-rows');
     const activeRows=estimate?.rows??[];
     for(const [limb,entry] of loadRows) entry.row.hidden=!activeRows.some(load=>load.limb===limb);
@@ -122,10 +125,12 @@
   }
   function drawBoard(route = null, activeStep = -1, figure = null) {
     $('focus-climber').disabled = !figure;
+    $('focus-hand').disabled = !figure;
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
       const show=$('board-3d-forces').checked;
-      const forces=figure?.depth && show ? (figure.physics ? ClimbGenIK.contactEffort(figure) : ClimbGenIK.supportForces(figure)) : null;
+      const forces=figure?.depth && show && !figure.motion?.rapid && !figure.motion?.swinging
+        ? (figure.physics ? ClimbGenIK.contactEffort(figure) : ClimbGenIK.supportForces(figure)) : null;
       const usable=forces && (figure.physics ? physicsBalanced(forces) : ClimbGenIK.usableBalance(forces));
       const display=forces ? {...forces,beta:true,onHold:true,contacts:usable?forces.contacts:[]} : null;
       spatialView.update(route, step?.id, figure, display);
@@ -177,6 +182,16 @@
   $('board-3d-tools').addEventListener('click', event => {
     const action = event.target.closest('[data-camera]')?.dataset.camera;
     if (action === 'climber' && currentPose) spatialView.focus(currentPose.points.neck, 115, currentPose.depth?.neck);
+    else if(action==='hand' && currentPose) {
+      if(!betaPaused)$('playback-toggle').click();
+      const {movingLimb,airborne}=currentPose.motion || {};
+      const preferred=movingLimb?.endsWith('Hand') ? movingLimb : 'rightHand';
+      const other=preferred==='leftHand' ? 'rightHand' : 'leftHand';
+      const inFlight=airborne && preferred===movingLimb;
+      const otherPlanted=currentPose.contactIds?.[preferred]==null && currentPose.contactIds?.[other]!=null;
+      const limb=inFlight || otherPlanted ? other : preferred;
+      spatialView.focusGrip(currentPose,limb);
+    }
     else if (action === 'closer' || action === 'farther') spatialView.zoom(action === 'closer' ? 0.86 : 1.16);
     else if (action) spatialView.preset(action);
   });
@@ -324,7 +339,8 @@
   // Physics keyframes per plan (pose_physics.js). `?beta=legacy` keeps the
   // earlier scripted stance for comparison.
   const physicsKeyframes = new WeakMap();
-  const legacyBeta = new URLSearchParams(location.search).get('beta') === 'legacy' || !window.ClimbGenPosePhysics;
+  const betaMode = new URLSearchParams(location.search).get('beta');
+  const legacyBeta = betaMode === 'legacy' || !window.ClimbGenPosePhysics;
   let poseSolve = null, betaRanking = null;
   function cancelPoseSolve() { poseSolve?.abort(); poseSolve = null; }
   function solveProgress(progress) {
@@ -383,17 +399,34 @@
     $('planner-diagnostics').textContent = plannerReport(betaResult);
     $('planner-debug').hidden = false;
     $('playback-controls').hidden = false;
+    const unresolved = keyframes?.totals.dynamicMoves.length || 0;
+    const styleNote = $('playback-style-note');
+    styleNote.hidden = playbackMovement.value !== 'static' || !unresolved;
+    if (!styleNote.hidden) styleNote.textContent = `Static balance could not be verified on ${unresolved} ${unresolved === 1 ? 'catch' : 'catches'}.`;
+  }
+  function preferredBetaIndex() {
+    if (playbackMovement.value !== 'static' || !betaRanking?.ranked?.length) return 0;
+    return betaRanking.ranked.reduce((best, candidate, i, ranked) => {
+      const current = ranked[best];
+      return candidate.infeasible < current.infeasible ||
+        (candidate.infeasible === current.infeasible && candidate.dynamic < current.dynamic) ? i : best;
+    }, 0);
   }
   // Solve one plan's keyframes in the background (for an alternative beta).
   async function ensureKeyframes(plan, stale) {
     if (legacyBeta || physicsKeyframes.has(plan)) return true;
-    poseSolve = new AbortController();
+    const job = new AbortController();
+    poseSolve = job;
     const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-    const solved = await ClimbGenPosePhysics.solveAsync(plan, anchors, { signal: poseSolve.signal, onProgress: (p) => solveProgress({ phase: 'solve', ...p }) });
-    poseSolve = null;
-    if (!solved || stale()) return false;
-    physicsKeyframes.set(plan, solved);
-    return true;
+    try {
+      const solved = await ClimbGenPosePhysics.solveAsync(plan, anchors, { signal: job.signal,
+        onProgress: (p) => { if (!stale()) solveProgress({ phase: 'solve', ...p }); } });
+      if (!solved || job.signal.aborted || stale()) return false;
+      physicsKeyframes.set(plan, solved);
+      return true;
+    } finally {
+      if (poseSolve === job) poseSolve = null;
+    }
   }
   async function revealBeta() {
     if (!currentProblem) return;
@@ -411,7 +444,7 @@
       let result = problem.betaPlan;
       if (!result || (!legacyBeta && (result.alternatives?.length || 1) < 4)) {
         const wider = await ClimbGenPlanner.planAsync(problem, holdMap, { style: problem.style, movementIntent: problem.source.movementIntent, allowFlags: !legacyBeta, allowSkipping: true, requiredHandIds: problem.source.cruxHolds,
-          numStartingStances: 2, numAlternatives: 6, alternativeDepthSlack: legacyBeta ? 0 : 2 });
+          numStartingStances: 2, numAlternatives: 6, preserveBodyOptions: !legacyBeta, alternativeDepthSlack: legacyBeta ? 0 : 2 });
         if (wider.ok || !result?.ok) result = wider;
       }
       if (stale()) return;
@@ -446,9 +479,16 @@
         alternatives = solved.ranked.map((r) => alternatives[r.index]);
         physicsKeyframes.set(alternatives[0], solved.keyframes);
       }
-      betaResult = alternatives[0];
       betaAlternatives = alternatives;
-      activeBetaIndex = 0;
+      activeBetaIndex = preferredBetaIndex();
+      betaResult = alternatives[activeBetaIndex];
+      if (!await ensureKeyframes(betaResult,stale)) {
+        if (!stale()) {
+          button.textContent = 'Reveal beta';
+          $('beta-status').textContent = 'Pose solve cancelled';
+        }
+        return;
+      }
       showBeta();
       button.disabled = false;
       button.textContent = 'Replay beta';
@@ -470,6 +510,7 @@
   const timelines = new WeakMap();
   const betaClock = ClimbGenAnimation.clock();
   const playbackPosition = $('playback-position');
+  const playbackMovement = $('playback-movement');
   function showBetaFrame(elapsed, seeking = false) {
     const frame = betaTimeline.sample(elapsed);
     currentPose = frame.pose;
@@ -493,27 +534,57 @@
       if(!$('board-3d-canvas').hidden && $('board-3d-forces').checked) drawBoard(currentProblem,-1,frame.pose);
       betaClock.pause();
       $('playback-toggle').textContent = 'Replay';
-      $('beta-status').textContent = 'Finish controlled';
+      $('beta-status').textContent = betaTimeline.warningMoves ? `Replay complete · ${betaTimeline.warningMoves} modeled limit warnings` : 'Finish controlled';
       return;
     }
     const step = betaResult.steps[frame.stepIndex];
-    const action = step.movementType === 'hand match' ? 'Match' : step.label;
+    const action = frame.pose.motion?.technique ?? (step.movementType === 'hand match' ? 'Match' : step.label);
     const message = `${frame.stepIndex + 1}/${betaResult.steps.length} · ${action} · ${frame.phase}`;
     const status = $('beta-status');
     if (status.textContent !== message) status.textContent = message;
   }
-  function playBeta(startIndex = 0, resume = false) {
-    if (!betaResult?.ok) return;
+  async function playBeta(startIndex = 0, resume = false) {
+    if (!betaResult?.ok || poseSolve) return;
     cancelAnimationFrame(betaFrame);
     if (!resume || !betaTimeline) {
-      if (!timelines.has(betaResult)) {
+      const style = playbackMovement.value;
+      const replays = timelines.get(betaResult) || new Map();
+      if (!replays.has(style)) {
+        const plan=betaResult;
         const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-        timelines.set(betaResult, ClimbGenAnimation.create(betaResult, anchors,
-          legacyBeta ? { legacy: true } : { keyframes: physicsKeyframes.get(betaResult) }));
+        const job=new AbortController();
+        poseSolve=job;betaPaused=true;betaTimeline=null;
+        $('beta-button').textContent='Cancel motion preparation';
+        $('playback-toggle').disabled=true;$('playback-replay').disabled=true;
+        playbackMovement.disabled=true;
+        $('beta-status').textContent='Preparing movement…';
+        let timeline;
+        try {
+          timeline=await ClimbGenAnimation.createAsync(plan,anchors,{legacy:legacyBeta,procedural:betaMode==='procedural',
+            footCuts:style==='dynamic',staticReplay:style==='static',
+            keyframes:physicsKeyframes.get(plan),signal:job.signal,
+            onProgress:({done,total})=>{$('beta-status').textContent=`Preparing movement · ${done}/${total}`;}});
+        } catch(error) {
+          console.error('Could not prepare the beta timeline',error);
+        } finally {
+          if(poseSolve===job)poseSolve=null;
+          $('playback-toggle').disabled=false;$('playback-replay').disabled=false;
+          playbackMovement.disabled=legacyBeta || betaMode==='procedural';
+        }
+        if(plan!==betaResult || poseSolve)return;
+        $('beta-button').textContent='Replay beta';
+        if(!timeline || job.signal.aborted) {
+          $('beta-status').textContent=job.signal.aborted?'Motion preparation cancelled':'Playback unavailable';
+          $('playback-toggle').textContent='Play';
+          return;
+        }
+        replays.set(style,timeline);
+        timelines.set(plan,replays);
       }
-      betaTimeline = timelines.get(betaResult);
+      betaTimeline = replays.get(style);
       betaClock.reset(betaTimeline.segments[startIndex]?.start || 0);
     }
+    if($('tb2-view').hidden)return;
     if (!resume) $('sequence-list').scrollTop = 0;
     betaPaused = false;
     $('playback-toggle').textContent = 'Pause';
@@ -550,21 +621,36 @@
     }
   });
   $('playback-replay').addEventListener('click', () => playBeta(0));
-  $('playback-alternative').addEventListener('click', async () => {
-    if (betaAlternatives.length < 2 || poseSolve) return;
-    const index = (activeBetaIndex + 1) % betaAlternatives.length, plan = betaAlternatives[index];
+  async function selectBeta(index) {
+    const plan = betaAlternatives[index];
+    if (!plan || poseSolve) return;
     const revision = holdProfileRevision, problem = currentProblem;
     const stale = () => revision !== holdProfileRevision || problem !== currentProblem;
     if (!physicsKeyframes.has(plan) && !legacyBeta) {
       cancelAnimationFrame(betaFrame);
       betaPaused = true;
       $('playback-alternative').disabled = true;
-      if (!(await ensureKeyframes(plan, stale))) { $('playback-alternative').disabled = false; return; }
+      playbackMovement.disabled = true;
+      try {
+        if (!(await ensureKeyframes(plan, stale))) return;
+      } catch(error) {
+        console.error('Could not prepare the selected beta',error);
+        if(!stale())$('beta-status').textContent='That beta could not be prepared. Choose another beta or replay style.';
+        return;
+      } finally {
+        if(!stale())$('playback-alternative').disabled = false;
+        playbackMovement.disabled = legacyBeta || betaMode==='procedural';
+      }
     }
     activeBetaIndex = index;
     betaResult = plan;
     showBeta();
     playBeta(0);
+  }
+  playbackMovement.disabled=legacyBeta || betaMode==='procedural';
+  playbackMovement.addEventListener('change',()=>selectBeta(preferredBetaIndex()));
+  $('playback-alternative').addEventListener('click', () => {
+    if(betaAlternatives.length>1)selectBeta((activeBetaIndex+1)%betaAlternatives.length);
   });
   $('planner-debug').addEventListener('toggle', () => {
     if (currentProblem && currentPose) drawBoard(currentProblem, betaClock.elapsed >= betaTimeline?.duration ? -1 : betaPlaybackIndex, currentPose);
@@ -673,6 +759,12 @@
       const tiers = ['Easy','Intermediate','Advanced','Hard'];
       if (difficulty) $('hold-profile-info').textContent += ` Shape ${difficulty.shape}. Hand tier: ${difficulty.handTier == null ? 'unknown' : tiers[difficulty.handTier] + ' (chart-derived)'}.` ;
       if (difficulty?.footApproaches?.length) $('hold-profile-info').textContent += ` Foot tier varies by approach: ${[...new Set(difficulty.footApproaches.map(a=>tiers[a.tier]))].join(' / ')} (provisional).`;
+      const surface=holdGeometry?.holds?.[hold.id];
+      if(surface?.outline.length) {
+        const span=axis=>Math.max(...surface.outline.map(p=>p[axis]))-Math.min(...surface.outline.map(p=>p[axis]));
+        const size=[span(0),span(1),surface.depth].map(inches=>Math.round(inches*25.4/5)*5).join(' × ');
+        $('hold-profile-info').textContent += ` Approximate mounted width × height × depth ${size} mm.`;
+      }
     };
     const refresh = () => {
       holdProfileRevision++;
@@ -690,6 +782,7 @@
         $('planner-debug').hidden = true;
         $('sequence-list').replaceChildren();
       }
+      spatialView?.refreshHolds();
       preview(); drawBoard(currentProblem);
     };
     select.addEventListener('change', preview);
@@ -798,6 +891,7 @@
     showTB2Step('settings');
   });
   $('tb2-new').addEventListener('click', () => {
+    cancelPoseSolve();
     cancelAnimationFrame(betaFrame);
     betaPaused = true;
     betaClock.pause();

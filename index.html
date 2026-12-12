@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./styles.css?v=bde24e792e97" />
+    <link rel="stylesheet" href="./styles.css?v=be5331d66fcf" />
   </head>
   <body>
     <div class="app-shell">
@@ -76,6 +76,7 @@
                 <button class="view-button" type="button" data-camera="side">Side</button>
                 <button class="view-button" type="button" data-camera="reset">Reset</button>
                 <button class="view-button" id="focus-climber" type="button" data-camera="climber" disabled>Climber</button>
+                <button class="view-button" id="focus-hand" type="button" data-camera="hand" disabled>Grip</button>
                 <button class="view-button" type="button" data-camera="closer" aria-label="Zoom in">+</button>
                 <button class="view-button" type="button" data-camera="farther" aria-label="Zoom out">−</button>
                 <label class="board-3d-force-toggle"><input id="board-3d-forces" type="checkbox" /> Show hold loads</label>
@@ -117,6 +118,10 @@
               <button id="playback-replay" type="button">Replay</button>
               <button id="playback-alternative" type="button" disabled>Alternative beta</button>
               <label>Speed <select id="playback-speed"><option value="1">1×</option><option value="0.7">0.7×</option><option value="1.4">1.4×</option></select></label>
+              <label class="playback-movement">Replay style <select id="playback-movement">
+                <option value="dynamic">Dynamic</option><option value="static">Static</option>
+              </select></label>
+              <p id="playback-style-note" class="playback-style-note" aria-live="polite" hidden></p>
               <label class="playback-position">Position <input id="playback-position" type="range" min="0" max="1000" value="0" /></label>
             </div>
             <ol id="sequence-list" class="sequence-list"></ol>
@@ -321,8 +326,8 @@
         </section>
       </main>
     </div>
-    <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-vectors.js?v=406372583389"></script><script src="./data/tb2-hold-geometry.js?v=363739a5346e"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-route-evaluator.js?v=7f83a2e0d51f"></script><script src="./data/tb2-transformer-pool.js?v=770bec8bfbff"></script>
-    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=68f1a65555cb"></script><script src="./ik.js?v=7f7b7d75531b"></script><script src="./pose_physics.js?v=14903d399b13"></script><script src="./animation.js?v=a367dedf0687"></script><script src="./board_3d.js?v=3f584bc1af18"></script><script src="./planner.js?v=2fde5f4119bd"></script>
+    <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-vectors.js?v=406372583389"></script><script src="./data/tb2-hold-geometry.js?v=62ab8632bd4c"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-motion-library.js?v=0e4e0578b784"></script><script src="./data/tb2-route-evaluator.js?v=7f83a2e0d51f"></script><script src="./data/tb2-transformer-pool.js?v=770bec8bfbff"></script>
+    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=68f1a65555cb"></script><script src="./ik.js?v=3a27fa42a4a3"></script><script src="./pose_physics.js?v=7a25bee11de8"></script><script src="./motion.js?v=62dc17997335"></script><script src="./animation.js?v=397716187ee6"></script><script src="./board_3d.js?v=7923039d4b35"></script><script src="./planner.js?v=98910f04fc5b"></script>
     <script src="./analysis/video_player.js?v=b03b58e6e9d9"></script>
     <script src="./analysis/calibration.js?v=9fa33f54e4b4"></script>
     <script src="./analysis/analysis_model.js?v=3dbc951d0f9a"></script>
@@ -332,6 +337,6 @@
     <script src="./analysis/move_review.js?v=dfb0f5a4de21"></script>
     <script src="./analysis/pose_tracker.js?v=fe29e7ab66db"></script>
     <script src="./analysis/analysis_ui.js?v=62b90ecdb67f"></script>
-    <script src="./app.js?v=b95201093ee6"></script>
+    <script src="./app.js?v=352dfbab435f"></script>
   </body>
 </html>

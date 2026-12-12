@@ -5,10 +5,11 @@
 (function (root, factory) {
   if (!root.CLIMBGEN_SETTING_DATA && typeof require === 'function') require('./data/tb2-setting-data');
   const api = factory(root.ClimbGenIK || (typeof require === 'function' ? require('./ik') : null),
-    root.ClimbGenPosePhysics || (typeof require === 'function' ? require('./pose_physics') : null));
+    root.ClimbGenPosePhysics || (typeof require === 'function' ? require('./pose_physics') : null),
+    root.ClimbGenMotion || (typeof require === 'function' ? require('./motion') : null));
   root.ClimbGenAnimation = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
-})(globalThis, (IK, PosePhysics) => {
+})(globalThis, (IK, PosePhysics, Motion) => {
   const clamp = (x) => Math.max(0, Math.min(1, x));
   const ease = (x) => { x = clamp(x); return x * x * x * (10 + x * (-15 + x * 6)); };
   const mix = (a, b, t) => a + (b - a) * t;
@@ -40,7 +41,26 @@
   function create(plan, placements, options = {}) {
     if (!plan?.ok || !plan.initialPose || !plan.initialContacts) throw new Error('A contact plan is required for playback.');
     if (options.probe || options.legacy || !PosePhysics) return createLegacy(plan, placements, options);
-    return createPhysics(plan, placements, options);
+    const iterator=buildPhysics(plan,placements,options);
+    let next=iterator.next();
+    while(!next.done)next=iterator.next();
+    return next.value;
+  }
+  async function createAsync(plan, placements, options = {}) {
+    if(!plan?.ok || !plan.initialPose || !plan.initialContacts || options.legacy || options.probe || !PosePhysics) {
+      return create(plan,placements,options);
+    }
+    const keyframes=options.keyframes || await PosePhysics.solveAsync(plan,placements,options);
+    if(!keyframes || options.signal?.aborted)return null;
+    const iterator=buildPhysics(plan,placements,{...options,keyframes});
+    let next=iterator.next();
+    while(!next.done) {
+      options.onProgress?.({done:next.value,total:plan.steps.length});
+      await new Promise(resolve=>setTimeout(resolve,0));
+      if(options.signal?.aborted){iterator.return();return null;}
+      next=iterator.next();
+    }
+    return next.value;
   }
   function createLegacy(plan, placements, { overhangDeg = 40, probe = false, pacing = globalThis.CLIMBGEN_SETTING_DATA?.pacing } = {}) {
     const segments = [];
@@ -334,7 +354,8 @@
     return out;
   }
   const TRACK = 32, TIMING = 256, BEND_LIMBS = ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'];
-  function createPhysics(plan, placements, { overhangDeg = 40, keyframes = null } = {}) {
+  function* buildPhysics(plan, placements, { overhangDeg = 40, keyframes = null, procedural = false, references = true,
+    footCuts = false, staticReplay = false } = {}) {
     const solved = keyframes || PosePhysics.solvePlanSync(plan, placements, { overhangDeg });
     if (solved.moves.length !== plan.steps.length) throw new Error('Physics keyframes do not match the plan.');
     const segments = [];
@@ -352,26 +373,100 @@
       const distance = Math.hypot(to.x - from.x, to.y - from.y);
       const states = [previous.v, keys.release.v, keys.catch.v, keys.settled.v];
       const bodyDistance = Math.max(...states.slice(1).map((v, i) => Math.hypot(v[0] - states[i][0], v[1] - states[i][1], v[2] - states[i][2])));
-      const duration = Math.max(1250, Math.min(2800, 1000 + distance * 22 + bodyDistance * 15));
+      let duration = Math.max(1250, Math.min(2800, 1000 + distance * 22 + bodyDistance * 15));
       const isHand = step.limb.endsWith('Hand');
       const segment = { index, step, from, to, fromProfile: fromHold?.profile, toProfile: toHold?.profile, contacts: { ...contacts },
         start: total, duration, isHand, side: step.limb.startsWith('left') ? -1 : 1, stride: Math.min(1, distance / 26),
         highStep: isHand ? 0 : clamp((to.y - from.y) / 20), release: isHand ? 0.24 : 0.27, catch: isHand ? 0.81 : 0.76,
         states, keyframes: keys, arc: 0, handDetour: 0, dynamic: Boolean(keys.catch.dynamic), flagFrom, flagTo };
       segment.release += segment.highStep * (isHand ? 0 : 0.05);
-      segment.times = [0, segment.release, segment.catch, 1];
+      if(Motion && !procedural) {
+        const supports=Object.entries(segment.contacts).filter(([limb,id])=>limb!==step.limb && id!=null)
+          .map(([limb,id])=>IK.contactAnchor(limb,IK.lookup(placements,id))).filter(Boolean);
+        segment.intent=Motion.describe(segment,supports,IK.DEFAULT_BODY.torsoLength);
+        if(staticReplay && segment.intent.technique.includes('(approximate)')) segment.intent.technique='controlled reach';
+        segment.reference=references ? Motion.prior(segment.intent,references) : null;
+        const timing=Motion.timing(segment.intent,duration);
+        duration=timing.duration*(staticReplay ? 1.15 : 1);
+        Object.assign(segment,timing);
+        if(footCuts && !staticReplay) {
+          const feet=['leftFoot','rightFoot'].map(limb=>segment.contacts[limb]!=null && segment.contacts[limb]===step.contacts[limb]
+            ? IK.lookup(placements,segment.contacts[limb]) : null);
+          const supportLimb=segment.side<0?'rightHand':'leftHand';
+          const supportHold=IK.lookup(placements,segment.contacts[supportLimb]);
+          segment.swing=Motion.swingPlan(segment,feet,IK.contactAnchor(supportLimb,supportHold));
+        }
+      }
       segment.supportFoot = supportFootFor({ step, startTorso: { x: previous.v[0], y: previous.v[1] }, to, contacts: segment.contacts }, placements);
+      const controlledCatch = segment.catch;
+      segment.jumpDuration = Math.max(duration,2050);
+      if (segment.swing) segment.catch = .66;
+      fitTrack(segment);
+      if (segment.swing?.flight && !swingFits(segment)) {
+        segment.swing.flight=null;
+        fitTrack(segment);
+      }
+      if (segment.swing && !swingFits(segment)) {
+        segment.swing = null;
+        segment.catch = controlledCatch;
+        fitTrack(segment);
+      }
+      if (segment.swing) duration = segment.jumpDuration;
+      // Slow fast joints down: per-interval speed limits, spread to neighbours.
+      // Sampled finely, since a repaired track can change quickly in places.
+      let priorPose = framePose(segment, 0, true);
+      const intervals = [], centers=[priorPose.diagnostics.centerOfMass];
+      segment.warningSamples=0;
+      for (let i = 1; i <= TIMING; i++) {
+        const nextPose = framePose(segment, i / TIMING, true);
+        let interval = duration / TIMING;
+        for (const key of trackedJoints) {
+          const speedLimit = key === 'pelvis' ? 42 : key.endsWith('Foot') || key.endsWith('Knee') ? 66 : 84;
+          interval = Math.max(interval, jointTravel(nextPose, priorPose, key) * 1000 / speedLimit);
+        }
+        intervals.push(interval);
+        centers.push(nextPose.diagnostics.centerOfMass);
+        const diagnostics=nextPose.diagnostics;
+        if(diagnostics.maxSegmentResidual>.15 || diagnostics.maxAngleViolationDeg>3 || diagnostics.minArmClearance<-.25)segment.warningSamples++;
+        priorPose = nextPose;
+      }
+      for (let i = 1; i < intervals.length; i++) intervals[i] = Math.max(intervals[i], intervals[i - 1] * .945);
+      for (let i = intervals.length - 2; i >= 0; i--) intervals[i] = Math.max(intervals[i], intervals[i + 1] * .945);
+      segment.frameTimes = [0];
+      for (const interval of intervals) segment.frameTimes.push(segment.frameTimes.at(-1) + interval);
+      if(segment.intent)segment.centers=centers;
+      segment.duration = segment.frameTimes.at(-1);
+      segments.push(segment);
+      total += segment.duration;
+      contacts = { ...step.contacts };
+      previous = keys.settled;
+      yield index+1;
+    }
+    function swingFits(segment) {
+      for (let i = 1; i < TRACK * 2; i++) {
+        const t = i / (TRACK * 2);
+        if (t < .12 || t >= segment.swing.on[1]) continue;
+        const { diagnostics: d } = framePose(segment, t, true);
+        if (d.maxAngleViolationDeg > 6 || d.maxSegmentResidual > .15 || d.footClearance < IK.FOOT_BELOW_HEAD - .05) return false;
+      }
+      return true;
+    }
+    function fitTrack(segment) {
+      segment.track = null;
+      segment.interpolate = null;
+      segment.times = [0, segment.release, segment.catch, 1];
       // Choose a side arc (and a detour for a hand) for the moving limb only.
-      const jointKey = step.limb.replace('Hand', 'Elbow').replace('Foot', 'Knee');
+      const jointKey = segment.step.limb.replace('Hand', 'Elbow').replace('Foot', 'Knee');
       let best = { cost: Infinity };
       const pathCost = (amplitude, detour) => {
         segment.arc = segment.side * amplitude; segment.handDetour = detour;
-        let cost = Math.abs(amplitude) * 0.12 + (amplitude < 0 ? 1 : 0) + Math.abs(detour) * 0.75, peakTravel = 0, peakCollision = 0, prior = null;
+        let cost = Math.abs(amplitude) * (segment.intent ? .27 : .12) + (amplitude < 0 ? 1 : 0)
+          + Math.abs(detour) * (segment.intent ? 1.1 : .75), peakTravel = 0, peakCollision = 0, prior = null;
         for (let i = 0; i <= 16; i++) {
           const t = segment.release + (segment.catch - segment.release) * i / 16;
           const pose = framePose(segment, t, true);
           const d = pose.diagnostics;
-          cost += d.maxAngleViolationDeg ** 2 * 0.02 + d.articulationCost * 1.2 + d.maxSegmentResidual ** 2 * 100 + 12 * d.bodyCollision;
+          cost += d.maxAngleViolationDeg ** 2 * 0.02 + d.articulationCost * 1.2 + d.maxSegmentResidual ** 2 * 100 + (segment.intent?40:12) * d.bodyCollision;
           peakCollision = Math.max(peakCollision, d.bodyCollision);
           if (prior) { const travel = jointTravel(pose, prior, jointKey); cost += travel ** 2 * 0.8; peakTravel = Math.max(peakTravel, travel); }
           prior = pose;
@@ -384,7 +479,9 @@
         if (result.cost < best.cost) best = { ...result, amplitude, detour };
       };
       for (const amplitude of [0, 6, -6, 14, -14, 24, -24]) consider(amplitude, 0);
-      if (isHand && best.peakCollision > 0.35) for (const detour of [-5, 5, -9, 9]) consider(best.amplitude, detour);
+      if (segment.isHand && best.peakCollision > (segment.intent ? .18 : .35)) {
+        for (const detour of [-5,5,-9,9])consider(best.amplitude,detour);
+      }
       segment.arc = segment.side * (best.amplitude ?? 0);
       segment.handDetour = best.detour ?? 0;
       // Body track between the keyframes, sampled every 1/TRACK of the move:
@@ -394,47 +491,69 @@
       const raw = [];
       for (let i = 0; i <= TRACK; i++) {
         const t = i / TRACK, v = hermite(segment.times, segment.states, t);
-        const searched = framePose(segment, t, true, v, false).bendOffsets || {};
+        const endpoint=segment.intent && (i===0 || i===TRACK);
+        const incoming=segment.intent && i>0 ? raw[i-1] : null;
+        const searched = endpoint ? {} : framePose(segment, t, true, v, false,incoming).bendOffsets || {};
         BEND_LIMBS.forEach((limb, k) => { if (Number.isFinite(searched[limb])) v[8 + k] = searched[limb]; });
         raw.push(v);
       }
-      const repaired = raw.map((v, i) => PosePhysics.repairState(v, (u) => framePose(segment, i / TRACK, true, u, true)).v);
+      const repaired = raw.map((v, i) => segment.intent && (i===0 || i===TRACK) ? v
+        : PosePhysics.repairState(v, (u) => framePose(segment, i / TRACK, true, u, true),120,Boolean(segment.intent)).v);
       segment.track = repaired.map((v, i) => (i === 0 || i === TRACK) ? v
         : v.map((x, c) => (repaired[i - 1][c] + 2 * x + repaired[i + 1][c]) / 4));
-      // Slow fast joints down: per-interval speed limits, spread to neighbours.
-      // Sampled finely, since a repaired track can change quickly in places.
-      let priorPose = framePose(segment, 0, true);
-      const intervals = [];
-      for (let i = 1; i <= TIMING; i++) {
-        const nextPose = framePose(segment, i / TIMING, true);
-        let interval = duration / TIMING;
-        for (const key of trackedJoints) {
-          const speedLimit = key === 'pelvis' ? 42 : key.endsWith('Foot') || key.endsWith('Knee') ? 66 : 84;
-          interval = Math.max(interval, jointTravel(nextPose, priorPose, key) * 1000 / speedLimit);
-        }
-        intervals.push(interval);
-        priorPose = nextPose;
+      if(segment.intent) {
+        segment.track=optimizeWindow(segment,repaired,segment.track);
+        segment.interpolate=Motion.track(segment.track);
       }
-      for (let i = 1; i < intervals.length; i++) intervals[i] = Math.max(intervals[i], intervals[i - 1] * .945);
-      for (let i = intervals.length - 2; i >= 0; i--) intervals[i] = Math.max(intervals[i], intervals[i + 1] * .945);
-      segment.frameTimes = [0];
-      for (const interval of intervals) segment.frameTimes.push(segment.frameTimes.at(-1) + interval);
-      segment.duration = segment.frameTimes.at(-1);
-      segments.push(segment);
-      total += segment.duration;
-      contacts = { ...step.contacts };
-      previous = keys.settled;
+    }
+    function optimizeWindow(segment,repaired,smoothed) {
+      // Keep the solved stances shared by adjacent moves. Penalize change in
+      // joint velocity across the whole window using the actual IK positions.
+      const weights={leftElbow:1,rightElbow:1,leftKnee:1,rightKnee:1,pelvis:.6,neck:.6};
+      function score(track) {
+        let cost=0,older=null,prior=null,previousAcceleration=null;
+        for(let i=0;i<=TRACK;i++) {
+          const pose=framePose(segment,i/TRACK,true,track[i],true),d=pose.diagnostics;
+          cost+=9*d.maxAngleViolationDeg**2+650*d.maxSegmentResidual**2+40*d.bodyCollision
+            +500*Math.max(0,IK.FOOT_BELOW_HEAD-d.footClearance)**2+12*PosePhysics.wallPenalty(pose);
+          if(older) {
+            const acceleration={};
+            for(const [key,weight] of Object.entries(weights)) {
+              const a=older.points[key],b=prior.points[key],c=pose.points[key];
+              const next=[c.x-2*b.x+a.x,c.y-2*b.y+a.y,pose.depth[key]-2*prior.depth[key]+older.depth[key]];
+              acceleration[key]=next;
+              cost+=weight*(next.reduce((sum,n)=>sum+2*n*n,0)+(previousAcceleration?
+                next.reduce((sum,n,k)=>sum+2*(n-previousAcceleration[key][k])**2,0):0));
+            }
+            previousAcceleration=acceleration;
+          }
+          older=prior;prior=pose;
+        }
+        return cost;
+      }
+      // Restrict optimization to blends of already solved nearby states;
+      // checking whole-window curvature avoids frame-to-frame branch swaps.
+      const twice=smoothed.map((v,i)=>i===0 || i===TRACK ? v
+        : v.map((x,k)=>(smoothed[i-1][k]+2*x+smoothed[i+1][k])/4));
+      const bendSmoothed=twice.map((v,i)=>i<2 || i>TRACK-2 ? v : v.map((x,k)=>{
+        if(k<8 || k>=12)return x;
+        return (twice[i-2][k]+4*twice[i-1][k]+6*x+4*twice[i+1][k]+twice[i+2][k])/16;
+      }));
+      return [smoothed,repaired,twice,bendSmoothed].map(track=>({track,cost:score(track)}))
+        .reduce((best,next)=>next.cost<best.cost?next:best).track;
     }
     function trackAt(segment, t) {
+      if(segment.interpolate)return segment.interpolate(t);
       const position = clamp(t) * TRACK, i = Math.min(TRACK - 1, Math.floor(position)), f = position - i;
       const a = segment.track[i], b = segment.track[i + 1];
       return a.map((x, c) => x + (b[c] - x) * f);
     }
     // `state` overrides the body state; `fixedBends` uses its bend offsets as
     // given (otherwise elbows search near them for a comfortable plane).
-    function framePose(segment, t, jointsOnly = false, state = null, fixedBends = Boolean(segment.track)) {
+    function framePose(segment, t, jointsOnly = false, state = null, fixedBends = Boolean(segment.track), incoming = null) {
       const v = state || (segment.track ? trackAt(segment, t) : hermite(segment.times, segment.states, t));
-      const reachT = ease((t - segment.release) / (segment.catch - segment.release));
+      const movement=segment.intent ? Motion.frame(segment.intent,segment.reference,t,segment.release,segment.catch) : null;
+      const reachT = movement?.reach ?? ease((t - segment.release) / (segment.catch - segment.release));
       const airborne = t > segment.release && t < segment.catch;
       const clearance = Math.sin(Math.PI * reachT) ** 2;
       let moving;
@@ -450,10 +569,38 @@
       } else moving = t <= segment.release ? segment.from : segment.to;
       frameMap.set('__moving_contact__', moving);
       const frameContacts = { ...segment.contacts, [segment.step.limb]: '__moving_contact__' };
-      const motion = { movingLimb: segment.step.limb, supportFoot: segment.supportFoot, load: 0, drive: 0, airborne,
+      const motion = { movingLimb: segment.step.limb, supportFoot: segment.supportFoot, load: movement?.load??0, drive: movement?.drive??0, airborne,
         grip: 1 - wave(t, segment.release - 0.07, segment.release + 0.12, segment.catch + 0.05),
-        gazeTarget: segment.to, attention: wave(t, 0, segment.release, 1) };
+        gazeTarget: segment.to, attention: movement?.attention ?? wave(t, 0, segment.release, 1) };
       const { torso, space, bendOffsets: keyedBends } = PosePhysics.inputs(v);
+      if(movement) {
+        torso.x+=movement.x;torso.y+=movement.y;torso.theta+=movement.shoulderRoll;
+        space.depth+=movement.depth;space.hipYaw+=movement.hipYaw;space.chestYaw+=movement.chestYaw;
+        space.activeRotation=Math.max(movement.load,movement.drive);
+        motion.technique=segment.intent.technique;
+        motion.activation=movement.activation;
+        motion.spineFlex=movement.spineFlex;
+        motion.spineSide=movement.spineSide;
+      }
+      if(segment.swing) {
+        const swing=Motion.swingFrame(segment.swing,t,overhangDeg,segment.catch,segment.jumpDuration);
+        motion.freeLimbs=Object.keys(swing.targets);
+        motion.takeoff=swing.crouch>0 && t<segment.swing.off[0];
+        motion.unsupported=swing.airborne;
+        torso.x+=swing.x;torso.y+=swing.y;space.depth+=swing.depth;
+        motion.spineFlex+=swing.bend;
+        if (segment.swing.flight) motion.handGrip={ [segment.swing.flight.limb]:1-swing.open };
+        if(motion.freeLimbs.length) {
+          motion.swinging=true;
+          motion.technique=segment.swing.flight ? 'dyno (approximate)' : 'jump and swing (approximate)';
+          motion.supportFoot=motion.freeLimbs.includes(segment.supportFoot) ? null : segment.supportFoot;
+          for(const [limb,target] of Object.entries(swing.targets)) {
+            const key='__swing_'+limb;
+            frameMap.set(key,target);
+            frameContacts[limb]=key;
+          }
+        }
+      }
       space.swingSide = segment.isHand ? 0 : segment.side;
       space.swing = clearance * segment.stride;
       let bendOffsets, bendPriors;
@@ -465,6 +612,9 @@
         // while a hand travels, clear of the head and chest).
         bendOffsets = { leftFoot: keyedBends.leftFoot, rightFoot: keyedBends.rightFoot };
         bendPriors = { leftHand: keyedBends.leftHand, rightHand: keyedBends.rightHand };
+        if(incoming)for(const [i,limb] of BEND_LIMBS.slice(0,2).entries()) {
+          bendPriors[limb]=mix(keyedBends[limb],incoming[8+i],.55*Math.sin(Math.PI*t));
+        }
         if (airborne && !segment.isHand) delete bendOffsets[segment.step.limb];
       }
       const { flag } = PosePhysics.inputs(v);
@@ -474,6 +624,11 @@
         pose.freeLimbs = [...(pose.freeLimbs || []), segment.step.limb];
       }
       pose.contactIds = t < segment.catch ? segment.contacts : segment.step.contacts;
+      if(motion.swinging) {
+        pose.contactIds={...pose.contactIds};
+        for(const limb of motion.freeLimbs)pose.contactIds[limb]=null;
+        if(airborne)pose.contactIds[segment.step.limb]=null;
+      }
       return pose;
     }
     function sample(elapsed = 0) {
@@ -488,13 +643,35 @@
         if (times[mid] > localTime) high = mid;
         else low = mid;
       }
-      const t = clamp((low + (localTime - times[low]) / (times[high] - times[low])) / (times.length - 1));
+      const t = phaseAtTime(times,low,high,localTime,Boolean(segment.intent));
       const pose = framePose(segment, t);
-      const phase = t < segment.release ? 'shift weight' : t < segment.catch
-        ? segment.isHand ? (segment.dynamic ? 'dynamic reach' : 'reach') : 'place foot' : 'settle';
+      if(segment.centers) {
+        const first=Math.max(0,low-6),mid=low,last=Math.min(TIMING,low+6);
+        const a=segment.centers[first],b=segment.centers[mid],c=segment.centers[last];
+        const dt1=(times[mid]-times[first])/1000,dt2=(times[last]-times[mid])/1000;
+        if(dt1>.018 && dt2>.018) {
+          pose.motion.comVelocity=Object.fromEntries(['x','y','z'].map(axis=>[axis,.0254*(c[axis]-a[axis])/(dt1+dt2)]));
+          pose.motion.comAcceleration=Object.fromEntries(['x','y','z'].map(axis=>[axis,.0508*((c[axis]-b[axis])/dt2-(b[axis]-a[axis])/dt1)/(dt1+dt2)]));
+          pose.motion.rapid=Math.hypot(...Object.values(pose.motion.comAcceleration))>2.5;
+        }
+      }
+      const phase = pose.motion?.unsupported ? 'all limbs airborne'
+        : pose.motion?.swinging ? (t<segment.catch?'push and reach':t<.82?'swing':'return feet')
+        : pose.motion?.takeoff && t<segment.release ? 'load for takeoff'
+        : t < segment.release ? 'shift weight' : t < segment.catch
+        ? segment.isHand ? (segment.dynamic && !staticReplay ? 'dynamic reach' : 'reach') : 'place foot' : 'settle';
       return { pose, stepIndex: segment.index, done: time >= total, phase, elapsed: time };
     }
-    return { sample, duration: total, segments, keyframes: solved };
+    return { sample, duration: total, segments, keyframes: solved,
+      warningMoves:segments.filter(segment=>segment.warningSamples>4).length };
+  }
+  function phaseAtTime(times,low,high,time,continuous) {
+    const dt=times[high]-times[low],u=clamp((time-times[low])/dt);
+    if(!continuous)return (low+u)/(times.length-1);
+    const a=low>0 ? 2*dt/(times[high]-times[low-1]) : 1;
+    const b=high<times.length-1 ? 2*dt/(times[high+1]-times[low]) : 1;
+    const phase=low+(u**3-2*u*u+u)*a+(-2*u**3+3*u*u)+(u**3-u*u)*b;
+    return clamp(phase/(times.length-1));
   }
   // Playback time is independent of render frequency and survives pause/speed
   // changes without reconstructing the pose from the start of a contact move.
@@ -511,5 +688,5 @@
       get elapsed() { return elapsed; },
     };
   }
-  return { create, clock };
+  return { create, createAsync, clock };
 });

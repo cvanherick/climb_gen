@@ -22,6 +22,7 @@ def analysis_version(name):
 
 data_path = ROOT / "data/tb2-mirror-40.js"
 setting_data_path = ROOT / "data/tb2-setting-data.js"
+motion_library_path = ROOT / "data/tb2-motion-library.js"
 transformer_pool_path = ROOT / "data/tb2-transformer-pool.js"
 route_evaluator_data_path = ROOT / "data/tb2-route-evaluator.js"
 spectrum_path = ROOT / "data/tb2-hold-spectrum.js"
@@ -34,6 +35,7 @@ hold_profiles_path = ROOT / "hold_profiles.js"
 hold_vectors_path = ROOT / "hold_vectors.js"
 app_path = ROOT / "app.js"
 animation_path = ROOT / "animation.js"
+motion_path = ROOT / "motion.js"
 ik_path = ROOT / "ik.js"
 pose_physics_path = ROOT / "pose_physics.js"
 planner_path = ROOT / "planner.js"
@@ -49,6 +51,7 @@ replacements = {
         f'<script src="./data/tb2-hold-geometry.js?v={cache_version(hold_geometry_path)}"></script>'
         f'<script src="./data/tb2-mirror-40.js?v={cache_version(data_path)}"></script>'
         f'<script src="./data/{setting_data_path.name}?v={cache_version(setting_data_path)}"></script>'
+        f'<script src="./data/{motion_library_path.name}?v={cache_version(motion_library_path)}"></script>'
         f'<script src="./data/tb2-route-evaluator.js?v={cache_version(route_evaluator_data_path)}"></script>'
         f'<script src="./data/{transformer_pool_path.name}?v={cache_version(transformer_pool_path)}"></script>'
     ),
@@ -60,6 +63,7 @@ replacements = {
         f'<script src="./route_generator.js?v={cache_version(route_generator_path)}"></script>'
         f'<script src="./ik.js?v={cache_version(ik_path)}"></script>'
         f'<script src="./pose_physics.js?v={cache_version(pose_physics_path)}"></script>'
+        f'<script src="./motion.js?v={cache_version(motion_path)}"></script>'
         f'<script src="./animation.js?v={cache_version(animation_path)}"></script>'
         f'<script src="./board_3d.js?v={cache_version(board_3d_path)}"></script>'
         f'<script src="./planner.js?v={cache_version(planner_path)}"></script>'
@@ -80,10 +84,11 @@ if DIST.exists():
     shutil.rmtree(DIST)
 (DIST / "data").mkdir(parents=True)
 (DIST / "assets").mkdir()
-for name in ("hold_spectrum.js", "animation.js", "hold_profiles.js", "hold_vectors.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "pose_physics.js", "planner.js", "styles.css"):
+for name in ("hold_spectrum.js", "animation.js", "motion.js", "hold_profiles.js", "hold_vectors.js", "app.js", "route_evaluator.js", "route_generator.js", "ik.js", "pose_physics.js", "planner.js", "styles.css"):
     shutil.copy2(ROOT / name, DIST / name)
 shutil.copy2(ROOT / "data/tb2-mirror-40.js", DIST / "data/tb2-mirror-40.js")
 shutil.copy2(setting_data_path, DIST / "data" / setting_data_path.name)
+shutil.copy2(motion_library_path, DIST / "data" / motion_library_path.name)
 shutil.copy2(route_evaluator_data_path, DIST / "data/tb2-route-evaluator.js")
 shutil.copy2(transformer_pool_path, DIST / "data" / transformer_pool_path.name)
 for image in (ROOT / "assets").glob("tb2-12x12-mirror-*.png"):

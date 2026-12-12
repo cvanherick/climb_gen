@@ -76,7 +76,12 @@
       if (initial.length >= (options.numStartingStances ?? 1)) break;
     }
     if (!initial.length) return { ok: false, reason: 'No contact sequence with a reachable starting stance on the selected feet.', expanded: 0 };
-    const keyOf = (s) => `${LIMBS.map(l => s.contacts[l]).join(',')}|${[...s.visited].sort().join(',')}|${requireMatch && !!s.matched}`;
+    function keyOf(s) {
+      const contacts=`${LIMBS.map(l=>s.contacts[l]).join(',')}|${[...s.visited].sort().join(',')}|${requireMatch && !!s.matched}`;
+      if(!options.preserveBodyOptions)return contacts;
+      const {x,y,theta}=s.pose.torso;
+      return `${contacts}|${Math.round(x/15)},${Math.round(y/12)},${Math.round(theta/.3)}`;
+    }
     const seen = new Map(initial.map(state => [keyOf(state), state.g]));
     const missingMiddle = s => Math.max(0, minimumUsed - middleIds.filter(id => s.visited.has(id)).length,
       middleIds.filter(id => mustUse.has(id) && !s.visited.has(id)).length);

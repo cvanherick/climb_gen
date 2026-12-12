@@ -4,10 +4,11 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const Planner = require('../planner');
 const Animation = require('../animation');
+const Motion = require('../motion');
 const IK = require('../ik');
 const Board = require('../board_3d');
 
-test('a hand match lands on its own part of the hold without moving the supporting hand', () => {
+test('a hand match lands on its own part of the hold and replay preparation can be cancelled', async () => {
   const placements = new Map([
     ['match', { x: -6, y: 67, z: 1.5, gripPatch: { x: -6, y: 67, z: 1.5, width: 6,
       hands: { leftHand: { x: -7.35 }, rightHand: { x: -4.65 } } } }],
@@ -25,6 +26,10 @@ test('a hand match lands on its own part of the hold without moving the supporti
     assert.deepEqual(timeline.sample(timeline.duration * progress).pose.points.leftHand, expected);
   }
   assert.deepEqual(timeline.sample(timeline.duration).pose.points.rightHand, { x: -4.65, y: 67 });
+  const job=new AbortController();
+  const cancelled=await Animation.createAsync(plan,placements,{keyframes:timeline.keyframes,signal:job.signal,
+    onProgress:()=>job.abort()});
+  assert.equal(cancelled,null);
 });
 
 function fixture() {
@@ -101,6 +106,95 @@ test('pause, speed changes and background delays preserve playback time', () => 
   assert.equal(clock.tick(5050, 0.7), 85);
   assert.equal(clock.tick(5100, 1.4), 155);
   assert.equal(clock.tick(20000), 255, 'background tabs must not jump ahead seconds');
+});
+
+test('deadpoint preparation and hand acceleration differ from a controlled reach',()=>{
+  const segment={step:{movementType:'reach'},isHand:true,flagFrom:false,flagTo:false,side:1,
+    from:{x:0,y:60},to:{x:16,y:76},stride:.86,highStep:0};
+  const supports=[{x:-12,y:57},{x:6,y:24}];
+  const reach=Motion.describe(segment,supports,IK.DEFAULT_BODY.torsoLength);
+  const deadpoint=Motion.describe({...segment,step:{movementType:'deadpoint-like'}},supports,IK.DEFAULT_BODY.torsoLength);
+  assert.equal(deadpoint.technique,'deadpoint (approximate)');
+  const timing=Motion.timing(deadpoint,1400);
+  const early=Motion.frame(deadpoint,null,timing.release*.7,timing.release,timing.catch);
+  assert.ok(early.load>.75 && early.attention>.8 && early.activation<.5);
+  const mid=Motion.frame(deadpoint,null,.5,timing.release,timing.catch);
+  assert.ok(mid.reach>Motion.frame(reach,null,.5,timing.release,timing.catch).reach);
+  assert.equal(Motion.frame(deadpoint,null,timing.catch,timing.release,timing.catch).activation,0);
+  assert.equal(Motion.frame(deadpoint,null,1,timing.release,timing.catch).activation,1);
+  assert.ok(Motion.prior(reach,true));
+  assert.equal(Motion.prior(reach,true,{schemaVersion:1}),null);
+});
+
+test('mirrored crossover uses the same normalized geometry with opposite torso turns',()=>{
+  const right={step:{movementType:'cross-through'},isHand:true,side:1,stride:1,highStep:0,
+    from:{x:14,y:55},to:{x:-8,y:68}};
+  const left={...right,side:-1,from:{x:-14,y:55},to:{x:8,y:68}};
+  const a=Motion.describe(right,[{x:12,y:23}],20),b=Motion.describe(left,[{x:-12,y:23}],20);
+  assert.equal(a.technique,'crossover');
+  assert.deepEqual(a.geometry,b.geometry);
+  const ma=Motion.frame(a,null,.5,.24,.81),mb=Motion.frame(b,null,.5,.24,.81);
+  assert.equal(ma.chestYaw,-mb.chestYaw);
+  assert.equal(ma.shoulderRoll,-mb.shoulderRoll);
+});
+
+test('a jumping reach releases both feet, keeps the supporting hand, and returns to the same footholds',()=>{
+  const placements={lh:{x:-10,y:61,z:1},rh:{x:9,y:57,z:1},
+    target:{x:15,y:80,z:1},lf:{x:-10,y:23,z:1},rf:{x:12,y:22,z:1}};
+  const initialContacts={leftHand:'lh',rightHand:'rh',leftFoot:'lf',rightFoot:'rf'};
+  const landed={...initialContacts,rightHand:'target'};
+  const initialPose=IK.solve(initialContacts,placements);
+  const plan={ok:true,initialPose,initialContacts,steps:[{id:'target',limb:'rightHand',contacts:landed,
+    movementType:'deadpoint-like',pose:IK.solve(landed,placements,initialPose.torso)}]};
+  const timeline=Animation.create(plan,placements,{footCuts:true});
+  const [segment]=timeline.segments;
+  assert.ok(segment.swing);
+  const samples=Array.from({length:90},(_,i)=>timeline.sample(timeline.duration*i/89));
+  const flight=samples.find(frame=>frame.pose.freeLimbs?.includes('leftFoot')&&frame.pose.freeLimbs.includes('rightFoot')&&frame.pose.motion.airborne);
+  assert.ok(flight,'both feet leave before the reaching hand catches');
+  const {pose}=flight;
+  assert.equal(pose.contactIds.leftFoot,null);
+  assert.equal(pose.contactIds.rightFoot,null);
+  assert.equal(pose.contactIds.rightHand,null);
+  assert.deepEqual(pose.points.leftHand,{x:-10,y:61});
+  assert.ok(flight.pose.depth.leftFoot>placements.lf.z);
+  assert.ok(Math.max(...samples.map(frame=>frame.pose.depth.leftFoot))>placements.lf.z+3);
+  assert.deepEqual(IK.contactEffort(pose).contacts.map(c=>c.limb),['leftHand']);
+  for(const {pose:frame} of samples) {
+    assert.ok(frame.diagnostics.footClearance>=IK.FOOT_BELOW_HEAD-.01);
+    for(const limb of ['leftFoot','rightFoot']) {
+      const toe=frame.points[limb];
+      assert.ok(Board.toWorld([toe.x,toe.y,frame.depth[limb]])[1]>=0);
+    }
+  }
+  assert.deepEqual(timeline.sample(timeline.duration).pose.contactIds,landed);
+  assert.equal(timeline.sample(timeline.duration).pose.depth.rightFoot,placements.rf.z);
+  const grounded=Animation.create(plan,placements,{keyframes:timeline.keyframes});
+  assert.equal(grounded.segments[0].swing,undefined);
+});
+
+test('dynamic beta can leave all four holds and catch again, while static beta stays controlled',()=>{
+  const {data,holdMap,geometry}=require('../scripts/beta_fixture').load();
+  const route={holds:data.generated[44].holds.map(([id,role])=>({id,role}))};
+  const plan=Planner.plan(route,holdMap,{maxExpanded:500,beamWidth:30,maxDepth:24});
+  assert.ok(plan.ok,plan.reason);
+  const mounts=Board.contactPlacements(holdMap,geometry);
+  const dynamic=Animation.create(plan,mounts,{footCuts:true});
+  const jump=dynamic.segments.find(segment=>segment.swing?.flight);
+  assert.ok(jump,'a steep upward move has a feasible all-limb release');
+  const frames=Array.from({length:100},(_,i)=>dynamic.sample(jump.start+jump.duration*i/100));
+  const airborne=frames.find(frame=>frame.phase==='all limbs airborne');
+  const loading=frames.find(frame=>frame.phase==='load for takeoff');
+  assert.ok(airborne && loading);
+  assert.ok(Object.values(airborne.pose.contactIds).every(id=>id===null));
+  assert.deepEqual(IK.contactEffort(airborne.pose).contacts,[]);
+  assert.ok(Math.abs(airborne.pose.diagnostics.jointAnglesDeg.lumbar-loading.pose.diagnostics.jointAnglesDeg.lumbar)>1);
+  assert.ok(airborne.pose.diagnostics.footClearance>=IK.FOOT_BELOW_HEAD-.05);
+  const caught=frames.find(frame=>frame.elapsed>airborne.elapsed && frame.pose.contactIds[jump.step.limb]===jump.step.contacts[jump.step.limb]);
+  assert.ok(caught,'the reaching hand catches the planned hold');
+  const controlled=Animation.create(plan,mounts,{keyframes:dynamic.keyframes,footCuts:true,staticReplay:true});
+  assert.ok(controlled.segments.every(segment=>!segment.swing));
+  assert.equal(controlled.segments[jump.index].intent.technique,'controlled reach');
 });
 
 test('a hand reach shifts weight off the hand before release, and a foot lifts between raised hold surfaces', () => {
@@ -200,6 +294,15 @@ test('a mapped grip anchors the hand and force at the same hold patch',()=>{
   assert.ok(pose.diagnostics.jointAnglesDeg.leftDigit2PIP>pose.diagnostics.jointAnglesDeg.rightDigit2PIP);
   assert.ok(pose.diagnostics.jointAnglesDeg.leftWrist>1);
   assert.ok(pose.hands.left.fingers.every(chain=>chain.every(point=>Number.isFinite(point.z))));
+  const digits=pose.hands.left.digits;
+  assert.deepEqual(digits.map(digit=>digit.name),['thumb','index','middle','ring','little']);
+  assert.ok(digits.every(digit=>Math.abs(Math.hypot(...digit.dorsal)-1)<1e-8));
+  const lengths=digits.map(digit=>digit.joints.slice(1).reduce((sum,p,index)=>{
+    const q=digit.joints[index];
+    return sum+Math.hypot(p.x-q.x,p.y-q.y,p.z-q.z);
+  },0));
+  assert.ok(lengths[2]>lengths[1] && lengths[1]>lengths[4] && lengths[4]>lengths[0]);
+  assert.notDeepEqual(digits[1].angles,digits[2].angles);
 });
 
 test('a cross-body grip clears the head and neck without moving the hand', () => {
@@ -226,6 +329,7 @@ test('a high toe near the pelvis is stepped onto like a steep stair: knee above 
     { space: { depth: 9, pitch: -0.24, hipYaw: 0.16, chestYaw: 0 }, physics: true, bendOffsets: { leftFoot: 0, rightFoot: 0 } });
   const height = key => Board.toWorld([pose.points[key].x, pose.points[key].y, pose.depth[key]])[1];
   assert.ok(height('leftKnee') > height('leftFoot') + 2, 'the knee rises above the high foot');
+  assert.equal(pose.diagnostics.highFootViolation,0,'a viable high step can pass above the hip line');
   const rotation = pose.diagnostics.jointAnglesDeg.leftHipRotation;
   assert.ok(rotation > -50 && rotation < 75, `hip rotation ${rotation}`);
   assert.ok(pose.diagnostics.maxSegmentResidual < 0.01);

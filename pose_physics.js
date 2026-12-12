@@ -71,6 +71,9 @@
   function jointLimitResidual(diagnostics) {
     return Math.hypot(...Object.values(diagnostics.jointViolationsDeg).map(degrees => Math.max(0, degrees - .5))) / 10;
   }
+  function wallPenalty(pose) {
+    return CLEARANCE_ENTRIES.reduce((sum,[key,min])=>sum+Math.max(0,min-(pose.depth[key]??min))**2,0);
+  }
 
   /* Score one candidate. Returns {v, feasibility, cost, pose, effort}. With a
      reference result, a candidate already less feasible than it is rejected
@@ -90,7 +93,7 @@
     }
     const feasibility = 10 * Math.max(0, d.maxSegmentResidual - 0.02) + jointLimitResidual(d)
       + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance) + Math.max(0, deepest - 2)
-      + Math.max(0, d.footAboveHip ?? -1); // no foot above the hip line
+      + Math.max(0,d.footAboveHip);
     return { pose, wall, feasibility };
   }
   function evaluate(v, context, reference = null) {
@@ -444,14 +447,15 @@
      the hard joint limits while staying as close as possible to it. Kinematic
      only, so it is cheap: no force solve. `build(v)` returns the pose. */
   const REPAIR_WEIGHTS = [.05, .05, .05, 2, 2, 2, 2, 2, .5, .5, .5, .5, 1, 1, .02, .02];
-  function repairState(v, build, budget = 120) {
+  function repairState(v, build, budget = 120, checkWall = false) {
     const score = (u) => {
       const pose = build(u), d = pose.diagnostics;
       const feasibility = jointLimitResidual(d) + 10 * Math.max(0, d.maxSegmentResidual - 0.02)
-        + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance) + Math.max(0, d.footAboveHip ?? -1);
+        + Math.max(0, IK.FOOT_BELOW_HEAD - 0.001 - d.footClearance) + (checkWall ? d.highFootViolation : Math.max(0,d.footAboveHip))
+        + (checkWall ? .4*Math.max(0,...CLEARANCE_ENTRIES.map(([key])=>-(pose.depth[key]??0))) + .45*Math.max(0,d.bodyCollision-.22) : 0);
       let distance = 0;
       for (let i = 0; i < u.length; i++) distance += REPAIR_WEIGHTS[i] * (u[i] - v[i]) ** 2;
-      return { v: u, feasibility, cost: distance + 0.5 * d.articulationCost };
+      return { v: u, feasibility, cost: distance + 0.5 * d.articulationCost + (checkWall ? wallPenalty(pose):0) };
     };
     let best = score(v), evaluations = 1, step = STEPS.map((s) => s / 2);
     if (best.feasibility < 1e-6) return best;
@@ -488,5 +492,5 @@
     return { x: pose.points[limb].x, y: pose.points[limb].y, z: pose.depth[limb] };
   }
   return { VARIABLES, BUDGET, inputs, poseFor, flagPoint, complete, evaluate, solveKeyframe, solvePlan, solvePlanSync, rankPlan, solveBest,
-    solveAsync, solveBestAsync, stanceSeed, hangSeed, repairState, timelineEffort };
+    solveAsync, solveBestAsync, stanceSeed, hangSeed, repairState, wallPenalty, timelineEffort };
 });

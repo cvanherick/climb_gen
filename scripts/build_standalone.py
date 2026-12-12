@@ -9,6 +9,7 @@ styles = (ROOT / "styles.css").read_text()
 dataset = (ROOT / "data/tb2-mirror-40.js").read_text()
 transformer_pool = (ROOT / "data/tb2-transformer-pool.js").read_text()
 setting_data = (ROOT / "data/tb2-setting-data.js").read_text()
+motion_library = (ROOT / "data/tb2-motion-library.js").read_text()
 route_evaluator_data = (ROOT / "data/tb2-route-evaluator.js").read_text()
 spectrum = (ROOT / "data/tb2-hold-spectrum.js").read_text()
 spectrum_api = (ROOT / "hold_spectrum.js").read_text()
@@ -18,7 +19,7 @@ hold_geometry = (ROOT / "data/tb2-hold-geometry.js").read_text()
 hold_profiles = (ROOT / "hold_profiles.js").read_text()
 hold_vectors = (ROOT / "hold_vectors.js").read_text()
 app = (ROOT / "app.js").read_text()
-models = "\n".join((ROOT / name).read_text() for name in ("ik.js", "pose_physics.js", "animation.js", "board_3d.js", "planner.js"))
+models = "\n".join((ROOT / name).read_text() for name in ("ik.js", "pose_physics.js", "motion.js", "animation.js", "board_3d.js", "planner.js"))
 route_generator = (ROOT / "route_generator.js").read_text()
 route_evaluator = (ROOT / "route_evaluator.js").read_text()
 image_data = {
@@ -29,7 +30,7 @@ image_data = {
 image_data["holdAtlas"] = "data:image/webp;base64," + base64.b64encode((ROOT / "assets/tb2-hold-crops-atlas.webp").read_bytes()).decode("ascii")
 replacements = {
     "<!-- INLINE_STYLES -->": f"<style>\n{styles}\n</style>",
-    "<!-- INLINE_DATA -->": f"<script>\n{dataset}\n{transformer_pool}\n{setting_data}\n{spectrum}\n{profiles}\n{hold_vectors_data}\n{hold_geometry}\n{route_evaluator_data}\nwindow.CLIMBGEN_ASSETS = {json.dumps(image_data, separators=(',', ':'))};\n</script>",
+    "<!-- INLINE_DATA -->": f"<script>\n{dataset}\n{transformer_pool}\n{setting_data}\n{motion_library}\n{spectrum}\n{profiles}\n{hold_vectors_data}\n{hold_geometry}\n{route_evaluator_data}\nwindow.CLIMBGEN_ASSETS = {json.dumps(image_data, separators=(',', ':'))};\n</script>",
     "<!-- INLINE_MODELS -->": f"<script>\n{spectrum_api}\n{hold_profiles}\n{hold_vectors}\n{route_evaluator}\n{route_generator}\n{models}\n</script>",
     "<!-- INLINE_APP -->": f"<script>\n{app}\n</script>",
     "<!-- INLINE_ANALYSIS -->": "<script>\n" + "\n".join(

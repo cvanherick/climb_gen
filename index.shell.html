@@ -76,6 +76,7 @@
                 <button class="view-button" type="button" data-camera="side">Side</button>
                 <button class="view-button" type="button" data-camera="reset">Reset</button>
                 <button class="view-button" id="focus-climber" type="button" data-camera="climber" disabled>Climber</button>
+                <button class="view-button" id="focus-hand" type="button" data-camera="hand" disabled>Grip</button>
                 <button class="view-button" type="button" data-camera="closer" aria-label="Zoom in">+</button>
                 <button class="view-button" type="button" data-camera="farther" aria-label="Zoom out">−</button>
                 <label class="board-3d-force-toggle"><input id="board-3d-forces" type="checkbox" /> Show hold loads</label>
@@ -117,6 +118,10 @@
               <button id="playback-replay" type="button">Replay</button>
               <button id="playback-alternative" type="button" disabled>Alternative beta</button>
               <label>Speed <select id="playback-speed"><option value="1">1×</option><option value="0.7">0.7×</option><option value="1.4">1.4×</option></select></label>
+              <label class="playback-movement">Replay style <select id="playback-movement">
+                <option value="dynamic">Dynamic</option><option value="static">Static</option>
+              </select></label>
+              <p id="playback-style-note" class="playback-style-note" aria-live="polite" hidden></p>
               <label class="playback-position">Position <input id="playback-position" type="range" min="0" max="1000" value="0" /></label>
             </div>
             <ol id="sequence-list" class="sequence-list"></ol>

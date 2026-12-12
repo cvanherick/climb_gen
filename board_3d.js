@@ -16,10 +16,39 @@
   const unit = v => scale(v, 1 / (Math.hypot(...v) || 1));
   const mix = (a, b, t) => add(scale(a, 1 - t), scale(b, t));
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+  const orbitOffset = (yaw, pitch) => [Math.cos(pitch)*Math.sin(yaw), Math.sin(pitch), Math.cos(pitch)*Math.cos(yaw)];
   const palette = { 5: [.22, 1, .33], 6: [.21, .57, 1], 7: [1, .22, .25], 8: [.99, .29, .84] };
   const skin = [.76, .57, .45], shirt = [.77, .29, .20], pants = [.21, .25, .28], rubber = [.11, .12, .13];
   const shoeUpper = [.29, .34, .30], hair = [.24, .18, .14];
   const defaultView = { yaw: .47, pitch: .21, distance: 258 };
+  const keyLight = unit([-.48, .66, .80]);
+  const lightRight = unit(cross([0, 1, 0], keyLight));
+  const lightUp = cross(keyLight, lightRight);
+  const lightProjection = `
+    uniform vec3 lightOrigin, keyLight, lightRight, lightUp;
+    vec3 lightSpace(vec3 world) {
+      vec3 p = world - lightOrigin;
+      return vec3(dot(p, lightRight) / 105.0, dot(p, lightUp) / 105.0, -dot(p, keyLight) / 145.0);
+    }`;
+  const reliefBands = {
+    jug:[[.98,.02,.12],[.89,.26,.05],[.86,.55,.18],[.94,.79,.5],[.80,.94,1.2],[.49,1,2.5],[.30,.84,3]],
+    edge:[[.99,.02,.08],[1,.27,.11],[.97,.64,.24],[.90,.91,.63],[.74,1,1.7],[.46,1,3]],
+    pinch:[[.98,.02,.08],[.95,.20,.12],[.80,.54,.31],[.83,.76,.62],[.68,.95,1.2],[.43,1,2.5]],
+    pocket:[[.98,.02,.10],[1,.23,.17],[.90,.67,.48],[.75,.94,1.2],[.55,1,2.6],[.28,.98,3],[.21,.64,2],[.12,.51,3]],
+    sloper:[[.99,.02,.08],[1,.20,.10],[.97,.47,.30],[.87,.73,.63],[.70,.93,1.2],[.40,1,2.5]],
+    foot:[[.99,.02,.08],[.98,.31,.15],[.88,.70,.49],[.69,.94,1.1],[.42,1,2.5]],
+  };
+  // Visually distinguish the molded lip and the narrow waists visible in
+  // the supplied hold crops. Manufacturer shape codes cover both mirrors.
+  const photoRelief = {
+    '24S': 'jug', '40L': 'pinch', '40R': 'pinch', '48L': 'pinch', '48R': 'pinch', '58S': 'pinch',
+  };
+  function surfaceStyle(hold) {
+    if(hold.profile?.kind==='foot' || hold.difficulty?.footApproaches?.length)return 'foot';
+    const typed=hold.profile?.gripType;
+    if(typed && Object.hasOwn(reliefBands,typed))return typed;
+    return photoRelief[hold.difficulty?.shape] ?? (hold.difficulty?.handTier>=2 && hold.set==='Wood' ? 'edge' : 'sloper');
+  }
 
   function gripPatch(hold,spec) {
     if (!spec?.outline?.length) return null;
@@ -42,7 +71,10 @@
     const halfSpan = Math.min(1.35, width * .23);
     const lateral = width > 0 ? clamp(dot(center, across), Math.min(...crossings) + halfSpan, Math.max(...crossings) - halfSpan) : 0;
     const anchor = add(center, scale(across, lateral - dot(center, across)));
+    const kind=surfaceStyle(hold);
+    const recess={jug:.16,pocket:.42,pinch:.04,edge:.025,sloper:0,foot:0}[kind];
     return { x:hold.x+center[0], y:hold.y+center[1], z:spec.depth, width, reviewed:Boolean(reviewed),
+      surface:{kind,depth:spec.depth,lipDirection:toward,recess:spec.depth*recess,source:'estimated-relief'},
       canMatch: width >= 3.7 && hold.profile?.kind !== 'foot' && hold.profile?.gripType !== 'pocket',
       hands: Object.fromEntries([['leftHand', -1], ['rightHand', 1]].map(([limb, side]) => {
         const p = add(anchor, scale(across, side * halfSpan));
@@ -109,6 +141,29 @@
         this.triangle(b, rings.at(-1)[i].point, rings.at(-1)[next].point, color);
       }
     }
+    jointed(a,b,c,upper,lower,color,reference,sides=12) {
+      const first=unit(sub(b,a)),last=unit(sub(c,b)),middle=unit(add(first,last));
+      // Share a ring at the hinge so the rest of the limb stays connected
+      // when it flexes. Project a common reference into each ring's plane.
+      const path=[...upper.slice(0,-1).map(([t,w,h])=>[mix(a,b,t),first,w,h]),
+        [b,middle,upper.at(-1)[1],upper.at(-1)[2]],
+        ...lower.slice(1).map(([t,w,h])=>[mix(b,c,t),last,w,h])];
+      const hinge=cross(first,last);
+      const stable=Math.hypot(...hinge)>.06 ? unit(hinge) : reference;
+      const rings=path.map(([center,axis,width,depth])=>{
+        const lateral=unit(Math.abs(dot(stable,axis))<.98?cross(stable,axis):cross([0,1,0],axis));
+        const z=cross(axis,lateral);
+        return Array.from({length:sides},(_,i)=>{
+          const angle=i*2*Math.PI/sides,x=Math.cos(angle),y=Math.sin(angle);
+          return {p:add(center,add(scale(lateral,width*x),scale(z,depth*y))),
+            n:unit(add(scale(lateral,x/width),scale(z,y/depth)))};
+        });
+      });
+      for(let j=1;j<rings.length;j++)for(let i=0;i<sides;i++) {
+        const n=(i+1)%sides,corners=[rings[j-1][i],rings[j-1][n],rings[j][n],rings[j][i]];
+        this.quad(...corners.map(v=>v.p),color,corners.map(v=>v.n));
+      }
+    }
     ellipsoid(center, size, color, axes = [[1,0,0], [0,1,0], [0,0,1]], rows = 9, columns = 14, hairline) {
       const vertex = (row, col) => {
         const latitude = row / rows * Math.PI - Math.PI / 2, longitude = col / columns * 2 * Math.PI;
@@ -130,12 +185,13 @@
     const color = scale(spec.color, 1 / 255);
     // Vertical walls of the hold round into the grip surface. The profile
     // preserves the measured silhouette and the existing contact depth.
-    const bands = [[.99, .02, .08], [1, .20, .10], [.97, .47, .30], [.87, .73, .63], [.70, .93, 1.2], [.40, 1, 2.5]];
-    const outlineCenter = scale(spec.outline.reduce((sum, [x, y]) => add(sum, [x, y, 0]), [0, 0, 0]), 1 / spec.outline.length);
-    const points = spec.outline.length <= 10 ? spec.outline.flatMap((point, i, outline) => {
+    const kind=surfaceStyle(hold),bands=reliefBands[kind];
+    const profile = spec.silhouette ?? spec.outline;
+    const outlineCenter = spec.silhouette ? [0, 0, 0] : scale(profile.reduce((sum, [x, y]) => add(sum, [x, y, 0]), [0, 0, 0]), 1 / profile.length);
+    const points = profile.flatMap((point, i, outline) => {
       const next = outline[(i + 1) % outline.length];
-      return [mix(point, next, .10), mix(point, next, .90)];
-    }) : spec.outline;
+      return [mix(point, next, .14), mix(point, next, .86)];
+    });
     const rings = bands.map(([width, height, slope]) => points.map(([x, y], i) => {
       const prev = points[(i + points.length - 1) % points.length], next = points[(i + 1) % points.length];
       const tangent = sub(next, prev);
@@ -153,7 +209,8 @@
         mesh.quad(...corners.map(c => c.point), color, corners.map(c => c.normal), material);
       }
       const a = rings.at(-1)[i], b = rings.at(-1)[next];
-      mesh.triangle(a.point, b.point, [hold.x, hold.y, spec.depth], color, [a.normal, b.normal, [0, 0, 1]], material);
+      const centerHeight=kind==='pocket' ? .50 : kind==='jug' ? .82 : 1;
+      mesh.triangle(a.point, b.point, [hold.x, hold.y, spec.depth*centerHeight], color, [a.normal, b.normal, [0, 0, 1]], material);
     }
   }
 
@@ -208,6 +265,24 @@
     return mesh;
   }
 
+  function torsoCurve(pose, point) {
+    if(!pose.points.lumbar || !pose.points.thoracic) return t => mix(point('pelvis'),point('neck'),t);
+    const times=[0,.31,.67,1];
+    const joints=['pelvis','lumbar','thoracic','neck'].map(point);
+    const tangents=joints.map((_,i)=>{
+      const first=Math.max(0,i-1),last=Math.min(i+1,joints.length-1);
+      return scale(sub(joints[last],joints[first]),1/(times[last]-times[first]));
+    });
+    return height=>{
+      if(height<0)return add(joints[0],scale(tangents[0],height));
+      if(height>1)return add(joints[3],scale(tangents[3],height-1));
+      const i=height<times[1]?0:height<times[2]?1:2;
+      const span=times[i+1]-times[i],t=(height-times[i])/span;
+      return add(mix(joints[i],joints[i+1],t*t*(3-2*t)),
+        add(scale(tangents[i],span*t*(t-1)**2),scale(tangents[i+1],span*t*t*(t-1))));
+    };
+  }
+
   function climberMesh(pose) {
     const mesh = new Mesh();
     if (!pose) return mesh;
@@ -217,31 +292,39 @@
     const hipSpan = sub(p('rightHip'), p('leftHip'));
     const up = unit(sub(neck, pelvis));
     const back = unit(cross(shoulderSpan, up));
+    const centerAt = torsoCurve(pose,p);
     for (const side of ['left', 'right']) {
       const hip = p(side + 'Hip'), knee = p(side + 'Knee'), ankle = p(side + 'Ankle');
       const shoulder = p(side + 'Shoulder'), elbow = p(side + 'Elbow'), wrist = p(side + 'Wrist');
       const toe = p(side + 'Foot'), heel = p(side + 'Heel'), hand = p(side + 'Hand');
-      mesh.segment(hip, knee, [[0,2.65,2.4],[.27,3.02,2.65],[.72,2.25,1.93],[1,1.78,1.65]], pants, back);
-      mesh.ellipsoid(knee, [1.77,1.77,1.66], pants);
-      mesh.segment(knee, ankle, [[0,1.76,1.65],[.31,1.85,1.93],[.72,1.28,1.25],[1,1.02,.99]], pants, back);
+      mesh.jointed(hip,knee,ankle,[[0,2.65,2.4],[.27,3.02,2.65],[.72,2.25,1.93],[1,1.67,1.52]],
+        [[0,1.67,1.52],[.31,1.85,1.93],[.72,1.28,1.25],[1,1.02,.99]],pants,back);
       const shoeAxis = unit(sub(toe, heel)), instep = sub(ankle, heel);
       const shoeTop = unit(sub(instep, scale(shoeAxis, dot(instep, shoeAxis))));
       const wrap = [[0,1.05,.54],[.22,1.23,.74],[.63,1.41,.60],[.91,1.18,.40],[1,.61,.28]];
       mesh.segment(heel, toe, wrap, rubber, shoeTop);
       mesh.segment(add(heel, scale(shoeTop,.42)), mix(add(toe, scale(shoeTop,.19)), toe, .4),
         [[0,1.02,.65],[.28,1.19,.85],[.67,1.36,.53],[1,.49,.20]], shoeUpper, shoeTop);
-      mesh.segment(shoulder, elbow, [[0,1.97,1.87],[.23,2.19,1.88],[.65,1.65,1.60],[1,1.28,1.22]], skin, back);
-      mesh.ellipsoid(elbow, [1.29,1.29,1.23], skin);
-      mesh.segment(elbow, wrist, [[0,1.29,1.24],[.3,1.50,1.20],[.75,.94,.86],[1,.67,.53]], skin, back);
+      mesh.jointed(shoulder,elbow,wrist,[[0,1.97,1.87],[.23,2.19,1.88],[.65,1.65,1.60],[1,1.25,1.17]],
+        [[0,1.25,1.17],[.3,1.50,1.20],[.75,.94,.86],[1,.67,.53]],skin,back);
       const palmNormal = pose.handFrames?.[side + 'Hand']?.n || back;
       mesh.segment(wrist, hand, [[0,.69,.56],[.45,.98,.43],[.82,.91,.41],[1,.68,.36]], skin, palmNormal);
-      for (const chain of pose.hands?.[side]?.fingers || []) {
+      for (const [digit,chain] of (pose.hands?.[side]?.fingers || []).entries()) {
+        const radius=digit===0 ? .25 : digit===4 ? .16 : .2;
         for (let i = 1; i < chain.length; i++) {
           const from = chain[i-1], to = chain[i];
-          mesh.segment([from.x,from.y,from.z], [to.x,to.y,to.z], [[0,.25-i*.027],[1,.23-i*.027]], skin, palmNormal, 7);
+          mesh.segment([from.x,from.y,from.z], [to.x,to.y,to.z], [[0,radius-i*.019],[1,radius-i*.025]], skin, palmNormal, 8);
+          if(i<chain.length-1)mesh.ellipsoid([to.x,to.y,to.z],Array(3).fill(radius-i*.022),skin,undefined,4,6);
         }
         const tip = chain.at(-1);
         mesh.ellipsoid([tip.x,tip.y,tip.z],[.13,.13,.13], skin, undefined, 4, 6);
+        const last = chain.at(-2), end = [tip.x,tip.y,tip.z];
+        const along = unit(sub(end,[last.x,last.y,last.z]));
+        const top = pose.hands[side].digits?.[digit]?.dorsal;
+        if(top) {
+          const nail = add(add(end,scale(along,-.12)),scale(top,radius-.086));
+          mesh.ellipsoid(nail,[radius*.63,.145,.027],[.79,.61,.55],[unit(cross(along,top)),along,top],5,8);
+        }
       }
       mesh.ellipsoid(shoulder, [2.33,2.24,2.15], shirt);
       mesh.segment(shoulder, mix(shoulder, elbow, .34), [[0,2.29,2.09],[.55,2.31,2.08],[1,1.96,1.84]], shirt, back);
@@ -252,9 +335,11 @@
       [.19,1.08,2.73,shirt],[.38,.90,2.48,shirt],[.61,.95,2.83,shirt],
       [.79,1,3.06,shirt],[.93,.97,2.65,shirt],[1.04,.44,1.74,shirt],
     ].map(([height, width, thickness, color]) => {
-      const center = mix(pelvis, neck, height);
-      const across = scale(mix(hipSpan, shoulderSpan, clamp(height, 0, 1)), width / 2);
-      const right = unit(across), depthAxis = unit(cross(right, up));
+      const center = centerAt(height);
+      const trunkUp = unit(sub(centerAt(height+.015),centerAt(height-.015)));
+      const span = mix(hipSpan, shoulderSpan, clamp(height, 0, 1));
+      const across = scale(sub(span,scale(trunkUp,dot(span,trunkUp))),width/2);
+      const right = unit(across), depthAxis = unit(cross(right, trunkUp));
       return { color, points: Array.from({ length: sides }, (_, i) => {
         const theta = i * 2 * Math.PI / sides;
         const c = Math.cos(theta), s = Math.sin(theta);
@@ -274,11 +359,15 @@
     const headUp = unit(sub(head, neck));
     const headBack = unit(cross(shoulderSpan, headUp));
     const headRight = unit(cross(headUp, headBack));
-    const faceAxes = [headRight, headUp, headBack];
+    const gaze=pose.motion?.gazeTarget;
+    const lookYaw=gaze ? clamp((gaze.x-neck[0])/36,-1,1)*.30*(pose.motion.attention??0) : 0;
+    const faceRight=add(scale(headRight,Math.cos(lookYaw)),scale(headBack,Math.sin(lookYaw)));
+    const faceBack=add(scale(headBack,Math.cos(lookYaw)),scale(headRight,-Math.sin(lookYaw)));
+    const faceAxes = [faceRight, headUp, faceBack];
     mesh.segment(neck, head, [[0,1.62,1.51],[.72,1.43,1.45],[1,1.56,1.5]], skin, headBack);
     mesh.ellipsoid(head, [2.78,3.64,2.84], skin, faceAxes, 16, 24,
       ([, y, z]) => y > .58 - .85 * z);
-    const facialPoint = (x,y,z) => add(head, add(scale(headRight,x), add(scale(headUp,y), scale(headBack,z))));
+    const facialPoint = (x,y,z) => add(head, add(scale(faceRight,x), add(scale(headUp,y), scale(faceBack,z))));
     mesh.ellipsoid(facialPoint(0,-.65,-2.48), [1.57,1.87,.61], skin, faceAxes);
     mesh.ellipsoid(facialPoint(0,-.22,-2.93), [.47,.74,.62], skin, faceAxes);
     for (const side of [-1,1]) {
@@ -330,12 +419,32 @@
       if (!gl.getShaderParameter(compiled, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(compiled));
       return compiled;
     }
-    const program = gl.createProgram();
-    const vertex = shader(gl.VERTEX_SHADER, `
+    function link(vertexSource, fragmentSource) {
+      const program = gl.createProgram();
+      const vertex = shader(gl.VERTEX_SHADER, vertexSource);
+      const fragment = shader(gl.FRAGMENT_SHADER, fragmentSource);
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      return program;
+    }
+    const precision = `
+      #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+      #else
+      precision mediump float;
+      #endif`;
+    const shadowPrecision = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision ? 'highp' : 'mediump';
+    const program = link(`
       attribute vec3 position, normal, color, surface;
       uniform vec3 eye, right, up, forward;
       uniform vec2 lens;
       varying mediump vec3 vNormal, vColor, vSurface, vEye;
+      varying ${shadowPrecision} vec3 vShadow;
+      ${lightProjection}
       void main() {
         vec3 relative = position - eye;
         float depth = dot(relative, forward);
@@ -345,15 +454,27 @@
         vColor = color;
         vSurface = surface;
         vEye = -relative;
-      }`);
-    const fragment = shader(gl.FRAGMENT_SHADER, `
-      #ifdef GL_FRAGMENT_PRECISION_HIGH
-      precision highp float;
-      #else
-      precision mediump float;
-      #endif
-      uniform sampler2D woodPhoto, plasticPhoto;
+        vShadow = lightSpace(position) * .5 + .5;
+      }`, `
+      ${precision}
+      uniform sampler2D woodPhoto, plasticPhoto, shadowMap;
+      uniform mediump vec3 keyDirection;
+      uniform float shadowTexel;
       varying mediump vec3 vNormal, vColor, vSurface, vEye;
+      varying ${shadowPrecision} vec3 vShadow;
+      float visibility(float facing) {
+        if (shadowTexel == 0.0 || any(lessThanEqual(vShadow, vec3(.002))) || any(greaterThanEqual(vShadow, vec3(.998)))) return 1.0;
+        float depth = vShadow.z - mix(.0021, .00095, facing);
+        float visible = 0.0;
+        for (int y = -1; y <= 1; y++) {
+          for (int x = -1; x <= 1; x++) {
+            vec2 sampleAt = vShadow.xy + vec2(float(x), float(y)) * shadowTexel;
+            vec2 packedDepth = texture2D(shadowMap, sampleAt).rg;
+            visible += step(depth, packedDepth.r + packedDepth.g / 255.0);
+          }
+        }
+        return visible / 9.0;
+      }
       void main() {
         float material = vSurface.z;
         if (material > 4.5 && material < 5.5) {
@@ -365,16 +486,18 @@
           return;
         }
         vec3 normal = normalize(vNormal);
-        vec3 light = normalize(vec3(-0.48, 0.66, 0.80));
+        vec3 light = keyDirection;
         float diffuse = max(0.0, dot(normal, light));
         float fill = max(0.0, dot(normal, normalize(vec3(.65, .30, .65))));
         vec3 pigment = vColor;
         vec2 p = vSurface.xy;
         float grit = fract(52.9829189 * fract(dot(floor(p * 37.0), vec2(.06711056, .00583715))));
         float shine = .035;
+        float gloss = 29.0;
         if (material > 5.5) {
           pigment *= .92 + .12 * grit + .05 * sin(p.x * .82) * sin(p.y * .9);
           shine = .012;
+          gloss = 16.0;
         } else if (material > 2.5) {
           float waviness = 1.7 * sin(p.y * .12 + p.x * .07) + .42 * sin(p.y * .52);
           float grain = sin(p.x * 2.9 + waviness) + .45 * sin(p.x * 10.9 + waviness);
@@ -388,17 +511,37 @@
           float chalk = clamp(sin(p.x * 1.8 + sin(p.y * 2.6)) * sin(p.y * 2.4), 0.0, 1.0);
           pigment = mix(pigment, vec3(.89, .88, .83), chalk * grit * (material < 1.5 ? .05 : .105));
           shine = material < 1.5 ? .034 : .05;
+          gloss = material < 1.5 ? 48.0 : 23.0;
         }
-        float highlight = pow(max(0.0, dot(normal, normalize(light + normalize(vEye)))), 36.0) * shine;
-        gl_FragColor = vec4(pigment * (.63 + .40 * diffuse + .16 * fill) + highlight, 1.0);
+        float lit = visibility(diffuse);
+        float highlight = pow(max(0.0, dot(normal, normalize(light + normalize(vEye)))), gloss) * shine * lit;
+        vec3 ambient = vec3(.65, .69, .73) + .16 * fill;
+        vec3 illumination = ambient + vec3(.48, .44, .37) * diffuse * lit;
+        gl_FragColor = vec4(pigment * illumination + highlight, 1.0);
       }`);
-    gl.attachShader(program, vertex);
-    gl.attachShader(program, fragment);
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-    gl.deleteShader(vertex);
-    gl.deleteShader(fragment);
-    gl.useProgram(program);
+    const shadowProgram = link(`
+      attribute vec3 position, surface;
+      varying mediump float material;
+      ${lightProjection}
+      void main() {
+        gl_Position = vec4(lightSpace(position), 1.0);
+        material = surface.z;
+      }`, `
+      ${precision}
+      varying mediump float material;
+      void main() {
+        if (material > 3.5 && material < 4.5) discard;
+        float depth = gl_FragCoord.z * 255.0;
+        gl_FragColor = vec4(floor(depth) / 255.0, fract(depth), 0.0, 1.0);
+      }`);
+    function setLighting(target) {
+      gl.useProgram(target);
+      const lighting = { lightOrigin: toWorld([0, 72, 0]), keyLight, lightRight, lightUp };
+      for (const [name, vector] of Object.entries(lighting)) gl.uniform3fv(gl.getUniformLocation(target, name), vector);
+    }
+    setLighting(shadowProgram);
+    setLighting(program);
+    gl.uniform3fv(gl.getUniformLocation(program, 'keyDirection'), keyLight);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.enable(gl.BLEND);
@@ -406,7 +549,26 @@
     gl.clearColor(.093, .089, .071, 1);
     const attributes = ['position', 'normal', 'color', 'surface'].map(name => gl.getAttribLocation(program, name));
     const uniforms = Object.fromEntries(['eye', 'right', 'up', 'forward', 'lens'].map(name => [name, gl.getUniformLocation(program, name)]));
-    attributes.forEach(location => gl.enableVertexAttribArray(location));
+    const shadowAttributes = ['position', 'surface'].map(name => gl.getAttribLocation(shadowProgram, name));
+    const shadowSize = Math.min(1536, gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+    const shadowTexture = gl.createTexture();
+    const shadowFrame = gl.createFramebuffer();
+    const shadowDepth = gl.createRenderbuffer();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, shadowTexture);
+    for (const [param, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, param, value);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, shadowSize, shadowSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFrame);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, shadowTexture, 0);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, shadowDepth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, shadowSize, shadowSize);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, shadowDepth);
+    const shadowsReady = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    gl.uniform1i(gl.getUniformLocation(program, 'shadowMap'), 2);
+    gl.uniform1f(gl.getUniformLocation(program, 'shadowTexel'), shadowsReady ? 1 / shadowSize : 0);
 
     function buffer() { return { id: gl.createBuffer(), vertices: 0 }; }
     function upload(location, mesh, usage) {
@@ -418,6 +580,28 @@
       gl.bindBuffer(gl.ARRAY_BUFFER, location.id);
       attributes.forEach((attribute, i) => gl.vertexAttribPointer(attribute, 3, gl.FLOAT, false, 48, i * 12));
       gl.drawArrays(gl.TRIANGLES, 0, location.vertices);
+    }
+    function paintShadows() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFrame);
+      gl.viewport(0, 0, shadowSize, shadowSize);
+      gl.clearColor(1, 1, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DITHER);
+      gl.useProgram(shadowProgram);
+      shadowAttributes.forEach(attribute => gl.enableVertexAttribArray(attribute));
+      for (const model of [boardBuffer, climberBuffer]) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, model.id);
+        gl.vertexAttribPointer(shadowAttributes[0], 3, gl.FLOAT, false, 48, 0);
+        gl.vertexAttribPointer(shadowAttributes[1], 3, gl.FLOAT, false, 48, 36);
+        gl.drawArrays(gl.TRIANGLES, 0, model.vertices);
+      }
+      shadowAttributes.forEach(attribute => gl.disableVertexAttribArray(attribute));
+      gl.useProgram(program);
+      gl.enable(gl.BLEND);
+      gl.enable(gl.DITHER);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.clearColor(.093, .089, .071, 1);
     }
     function loadPhoto(unitIndex, sampler, source) {
       const texture = gl.createTexture();
@@ -448,8 +632,7 @@
     let routeDirty = true, poseDirty = true, forcesDirty = true;
     const pointers = new Map();
     function camera() {
-      const e = Math.cos(view.pitch);
-      const offset = [e * Math.sin(view.yaw), Math.sin(view.pitch), e * Math.cos(view.yaw)];
+      const offset = orbitOffset(view.yaw, view.pitch);
       const forward = scale(offset, -1);
       const right = unit(cross(forward, [0, 1, 0]));
       return { eye: add(target, scale(offset, view.distance)), forward, right, up: cross(right, forward) };
@@ -463,12 +646,6 @@
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const width = Math.round(clientWidth * dpr), height = Math.round(clientHeight * dpr);
         if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-        gl.viewport(0, 0, width, height);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        for (const [key, value] of Object.entries(camera())) gl.uniform3fv(uniforms[key], value);
-        // Widen the horizontal field without cutting off the wall on phones.
-        const focal = 2.9 * Math.min(1, width / height);
-        gl.uniform2f(uniforms.lens, focal * height / width, focal);
         if (routeDirty) {
           const mesh = new Mesh();
           for (const { id, role } of route?.holds || []) {
@@ -480,12 +657,20 @@
         }
         if (poseDirty) {
           upload(climberBuffer, climberMesh(pose), gl.DYNAMIC_DRAW);
+          if (shadowsReady) paintShadows();
           poseDirty = false;
         }
         if (forcesDirty) {
           upload(forceBuffer, forceMesh(balance), gl.DYNAMIC_DRAW);
           forcesDirty = false;
         }
+        gl.viewport(0, 0, width, height);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        for (const [key, value] of Object.entries(camera())) gl.uniform3fv(uniforms[key], value);
+        // Widen the horizontal field without cutting off the wall on phones.
+        const focal = 2.9 * Math.min(1, width / height);
+        gl.uniform2f(uniforms.lens, focal * height / width, focal);
+        attributes.forEach(attribute => gl.enableVertexAttribArray(attribute));
         paint(boardBuffer);
         paint(routeBuffer);
         paint(climberBuffer);
@@ -496,6 +681,7 @@
           paint(forceBuffer);
           gl.enable(gl.DEPTH_TEST);
         }
+        attributes.forEach(attribute => gl.disableVertexAttribArray(attribute));
       });
     }
     function preset(name) {
@@ -563,9 +749,43 @@
     preset('reset');
     return {
       preset, zoom,
+      refreshHolds() {
+        upload(boardBuffer, boardMesh(placements, geometry), gl.STATIC_DRAW);
+        poseDirty = true;
+        redraw();
+      },
       focus(point, distance = 62, depth = point.z ?? 0) {
         target = toWorld([point.x, point.y, depth]);
         view.distance = distance;
+        redraw();
+      },
+      focusGrip(figure, limb) {
+        const point = key => toWorld([figure.points[key].x, figure.points[key].y, figure.depth?.[key] || 0]);
+        const aim = point(limb);
+        const occluders = [['pelvis','neck',4],['neck','head',2.7]];
+        for (const side of ['left', 'right']) occluders.push(
+          [side+'Hip',side+'Knee',2.8], [side+'Knee',side+'Ankle',1.9], [side+'Ankle',side+'Foot',1.4],
+          [side+'Shoulder',side+'Elbow',2.2], [side+'Elbow',side+'Wrist',1.5]);
+        const samples = occluders.flatMap(([a,b,radius])=>{
+          if (!figure.points[a] || !figure.points[b]) return [];
+          const start=point(a), end=point(b);
+          return Array.from({length:9},(_,i)=>({offset:sub(mix(start,end,i/8),aim),radius}));
+        });
+        let best = { cost: Infinity, yaw: defaultView.yaw, pitch: defaultView.pitch };
+        for (const yaw of [defaultView.yaw,-.47,0,.86,-.86,1.13,-1.13]) for (const pitch of [.21,-.12,.47,-.39]) {
+          const direction = orbitOffset(yaw,pitch);
+          if(dot(direction,toWorld([0,0,1]))<.32)continue;
+          let cost=.07*Math.abs(yaw-view.yaw)+.10*Math.abs(pitch-view.pitch);
+          for(const {offset,radius} of samples) {
+            const distance=dot(offset,direction);
+            if(distance<1.6 || distance>25)continue;
+            const clearance=Math.hypot(...sub(offset,scale(direction,distance)));
+            cost+=Math.max(0,radius+.9-clearance)**2;
+          }
+          if(cost<best.cost)best={cost,yaw,pitch};
+        }
+        target=aim;
+        view={yaw:best.yaw,pitch:best.pitch,distance:25};
         redraw();
       },
       update(nextRoute, nextActive, nextPose, nextBalance) {

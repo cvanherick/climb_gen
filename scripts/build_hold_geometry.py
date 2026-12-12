@@ -13,6 +13,10 @@ def load_script(path):
     return json.loads((ROOT / path).read_text().split("=", 1)[1].strip().rstrip(";"))
 
 
+def round_outline(points):
+    return [[round(float(x), 2), round(float(y), 2)] for x, y in points]
+
+
 def footprint(image, labels, stats, label, anchor):
     x, y, width, height, _ = stats[label]
     ys, xs = np.where(labels[y:y + height, x:x + width] == label)
@@ -24,8 +28,23 @@ def footprint(image, labels, stats, label, anchor):
     hull = cv2.convexHull(world.astype("float32"))
     hull = cv2.approxPolyDP(hull, 0.14, True).reshape(-1, 2).tolist()
     minor = min(cv2.minAreaRect(world.astype("float32"))[1])
-    return {"depth": round(float(np.clip(0.45 * minor, 0.55, 3.1)), 2),
-            "outline": [[round(x, 2), round(y, 2)] for x, y in hull], "color": color}
+    result = {"depth": round(float(np.clip(0.45 * minor, 0.55, 3.1)), 2),
+              "outline": round_outline(hull), "color": color}
+
+    # Retain photographed waist and lip recesses that the convex hull fills
+    # in. A center cap is safe only when every perimeter edge faces outward
+    # from the anchor. Keep the hull for contact fitting and fallback visuals.
+    mask = (labels[y:y + height, x:x + width] == label).astype("uint8")
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    outline = (max(contours, key=cv2.contourArea).reshape(-1, 2) + [x, y] - anchor) * [136 / image.shape[1], -144 / image.shape[0]]
+    outline = cv2.approxPolyDP(outline.astype("float32"), 0.12, True).reshape(-1, 2)
+    cross_from_anchor = outline[:, 0] * np.roll(outline[:, 1], -1) - outline[:, 1] * np.roll(outline[:, 0], -1)
+    star_shaped = (cross_from_anchor > 0).all() or (cross_from_anchor < 0).all()
+    hull_area = cv2.contourArea(np.array(hull, dtype="float32"))
+    outline_area = cv2.contourArea(outline)
+    if star_shaped and 0.74 * hull_area < outline_area < 0.96 * hull_area:
+        result["silhouette"] = round_outline(outline)
+    return result
 
 
 def main():
@@ -63,8 +82,10 @@ def main():
         source = meshes[source_id]
         angle = compass[hold["installationMarker"]] - compass[catalog[source_id]["installationMarker"]]
         c, s = math.cos(angle), math.sin(angle)
-        meshes[id] = {**source, "outline": [[round(x*c - y*s, 2), round(x*s + y*c, 2)]
-                                             for x, y in source["outline"]], "rotatedFrom": int(source_id)}
+        meshes[id] = {**source, "rotatedFrom": int(source_id)}
+        for field in ("outline", "silhouette"):
+            if field in source:
+                meshes[id][field] = [[round(x*c - y*s, 2), round(x*s + y*c, 2)] for x, y in source[field]]
     assert len(meshes) == len(placements)
     data = {"layoutId": 10, "depthsEstimated": True, "holds": meshes}
     (ROOT / "data/tb2-hold-geometry.js").write_text(

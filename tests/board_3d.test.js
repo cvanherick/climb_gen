@@ -40,14 +40,36 @@ test('every Mirror hold has a footprint and a corresponding raised playback anch
   assert.equal(anchors.size, 498);
   assert.equal(Object.keys(geometry.holds).length, 498);
   assert.equal(geometry.depthsEstimated, true);
+  assert.ok(Object.values(geometry.holds).some(hold=>hold.silhouette));
   for (const [id, anchor] of anchors) {
-    const { depth, outline } = geometry.holds[id];
+    const { depth, outline, silhouette } = geometry.holds[id];
     assert.ok(depth > 0 && depth < 4);
     assert.ok(outline.length >= 3 && outline.every(pair => pair.length === 2 && pair.every(Number.isFinite)));
+    if(silhouette) {
+      assert.ok(silhouette.length>=3 && silhouette.every(pair=>pair.length===2 && pair.every(Number.isFinite)));
+      const edges=silhouette.map(([x,y],i)=>{
+        const [a,b]=silhouette[(i+1)%silhouette.length];
+        return x*b-a*y;
+      });
+      assert.ok(edges.every(edge=>edge>0)||edges.every(edge=>edge<0),'every edge is visible from the rendering anchor');
+    }
     const {gripPatch,...mount}=anchor;
     assert.deepEqual(mount, { ...original.get(id), z: depth });
     assert.equal(gripPatch.z,depth);
     assert.ok(gripPatch.width>0);
     assert.ok(Math.hypot(gripPatch.x-anchor.x,gripPatch.y-anchor.y) <= .49*Math.max(...outline.map(p=>Math.hypot(...p))));
   }
+});
+
+test('annotated grip types expose estimated recesses at the original scaled hold depth',()=>{
+  const outline=[[-3,-1],[3,-1],[3,1],[-3,1]], spec={outline,depth:1.75};
+  const hold=gripType=>({x:12,y:45,profile:{kind:'hand',gripType,verified:true,pull:{x:0,y:-1}}});
+  const bowl=Board.gripPatch(hold('pocket'),spec), edge=Board.gripPatch(hold('edge'),spec);
+  assert.equal(bowl.z,1.75);
+  assert.ok(bowl.surface.recess>edge.surface.recess);
+  assert.equal(bowl.surface.source,'estimated-relief');
+  assert.equal(bowl.canMatch,false);
+  const photographed=Board.gripPatch({x:12,y:45,difficulty:{shape:'24S'}},spec);
+  assert.equal(photographed.surface.kind,'jug');
+  assert.ok(photographed.surface.recess>0);
 });
