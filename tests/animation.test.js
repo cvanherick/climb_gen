@@ -195,7 +195,13 @@ test('dynamic beta can leave all four holds and catch again, while static beta s
   assert.ok(airborne.pose.diagnostics.footClearance>=IK.FOOT_BELOW_HEAD-.05);
   const caught=frames.find(frame=>frame.elapsed>airborne.elapsed && frame.pose.contactIds[jump.step.limb]===jump.step.contacts[jump.step.limb]);
   assert.ok(caught,'the reaching hand catches the planned hold');
+  const approach = frames.filter(frame => frame.elapsed < caught.elapsed).at(-1).pose;
+  const limb = jump.step.limb;
+  assert.equal(approach.contactIds[limb], null);
+  assert.equal(approach.gripPatches[limb].surface, mounts.get(String(jump.step.id)).gripPatch.surface);
+  assert.ok(approach.motion.fingerClosure < 1, 'pads are still opening around the lip on approach');
   const settled=dynamic.sample(jump.start+jump.duration-.01).pose;
+  assert.equal(settled.motion.fingerClosure, 1);
   for(const side of ['left','right']) {
     const foot=settled.feet[side],limb=side+'Foot';
     const toe=Board.toWorld([foot.toe.x,foot.toe.y,settled.depth[limb]]);
@@ -238,6 +244,7 @@ test('a hand reach shifts weight off the hand before release, and a foot lifts b
   assert.deepEqual(release.contacts.map(c => c.limb).sort(), ['leftFoot', 'leftHand', 'rightFoot']);
   assert.ok(timeline.keyframes.moves.every(m => m.settled.report.balanced), 'settled stances hold statically');
   assert.ok(airborne.motion.airborne && airborne.motion.grip < 0.5);
+  assert.equal(airborne.contactIds.rightHand, null, 'a moving hand has released its old hold');
   assert.ok(airborne.depth.rightHand > depths.nextHand);
   const closed=sample(reach,1).hands.right.digits;
   const open=airborne.hands.right.digits;

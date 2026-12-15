@@ -40,10 +40,14 @@ test('every Mirror hold has a footprint and a corresponding raised playback anch
   assert.equal(anchors.size, 498);
   assert.equal(Object.keys(geometry.holds).length, 498);
   assert.equal(geometry.depthsEstimated, true);
+  assert.match(geometry.mirrorArt.url, /12x12TB2MirrorLayout/);
+  assert.match(geometry.hardwareSource, /MIRROR_2024_TensionBoard2/);
   assert.ok(Object.values(geometry.holds).some(hold=>hold.silhouette));
   for (const [id, anchor] of anchors) {
-    const { depth, outline, silhouette } = geometry.holds[id];
+    const { depth, outline, silhouette, lightPipeMm, screwCount } = geometry.holds[id];
     assert.ok(depth > 0 && depth < 4);
+    assert.ok(lightPipeMm === 5 || lightPipeMm === 10);
+    assert.ok([2, 3, 4].includes(screwCount));
     assert.ok(outline.length >= 3 && outline.every(pair => pair.length === 2 && pair.every(Number.isFinite)));
     if(silhouette) {
       assert.ok(silhouette.length>=3 && silhouette.every(pair=>pair.length===2 && pair.every(Number.isFinite)));
@@ -75,4 +79,68 @@ test('annotated grip types expose estimated recesses at the original scaled hold
   const photographed=Board.gripPatch({x:12,y:45,difficulty:{shape:'24S'}},spec);
   assert.equal(photographed.surface.kind,'jug');
   assert.ok(photographed.surface.recess>0);
+});
+
+test('an incut leaves space under the lip on the pulling side only', () => {
+  const hold = { x: 0, y: 10, profile: { kind: 'hand', gripType: 'jug', verified: true, pull: { x: 0, y: -1 } } };
+  const spec = { depth: 2, outline: [[-3, -2], [3, -2], [3, 2], [-3, 2]] };
+  const surface = Board.gripPatch(hold, spec).surface;
+  assert.ok(surface.heightAt(0, 11.65) > 1.8);
+  assert.equal(surface.occupiedAt(0, 11.65, 1.15, .08), false);
+  assert.equal(surface.occupiedAt(0, 11.65, 1.7), true);
+  assert.equal(surface.occupiedAt(0, 8.35, 1.15), true);
+});
+
+test('both hands fit independent finger chains around the bundled Mirror surfaces', () => {
+  const {holdMap, geometry, profiles} = require('../scripts/beta_fixture').load();
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../data/tb2-hold-vectors'), 'utf8'), context);
+  const vectors = require('../hold_vectors').normalize(context.window.CLIMBGEN_HOLD_VECTORS, holdMap);
+  require('../hold_profiles').apply(holdMap, profiles, {}, vectors);
+  const mounts = Board.contactPlacements(holdMap, geometry);
+  const kinds = new Set();
+  for (const [id, hold] of mounts) {
+    const { surface } = hold.gripPatch;
+    if (surface.kind === 'foot') continue;
+    kinds.add(surface.kind);
+    for (const side of ['left','right']) {
+      const pose = IK.poseAt({x:hold.x, y:hold.y-37, theta:0}, {[side+'Hand']:id}, mounts,
+        {physics:true, space:{depth:13, pitch:-.2, hipYaw:0, chestYaw:0}});
+      const digits = pose.hands[side].digits;
+      assert.equal(digits.length, 5);
+      for (const digit of digits) {
+        for (let j = 1; j < digit.joints.length; j++) {
+          const a = digit.joints[j-1], b = digit.joints[j];
+          for (const t of [.25, .5, .75, 1]) {
+            const x=a.x+t*(b.x-a.x), y=a.y+t*(b.y-a.y), z=a.z+t*(b.z-a.z);
+            assert.ok(Number.isFinite(x+y+z) && z>0 && !surface.occupiedAt(x,y,z),
+              `#${id} ${side} ${digit.name} segment ${j} crosses the reconstructed surface`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(kinds.has('edge') && kinds.has('sloper') && kinds.has('pinch'));
+});
+
+test('a supplied scan overrides estimated relief and determines both grip and toe depth', () => {
+  const spec = {
+    depth: 2.1,
+    outline: [[-3, -2], [3, -2], [3, 2], [-3, 2]],
+    scan: {
+      source: 'test fixture',
+      vertices: [[-3, -2, 0], [3, -2, 0], [3, 2, 0], [-3, 2, 0],
+        [-3, -2, 1.5], [3, -2, 1.5], [3, 2, 2.1], [-3, 2, 2.1]],
+      triangles: [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+        [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]],
+    },
+  };
+  const location = { x: 5, y: 20, set: 'Wood' };
+  const board = Board.contactPlacements(new Map([['1', location]]), { holds: { 1: spec } });
+  const mount = board.get('1');
+  const hand = IK.contactAnchor('rightHand', mount);
+  assert.equal(mount.gripPatch.surface.source, 'supplied-scan');
+  assert.ok(Math.abs(mount.z - 1.8) < 1e-8);
+  assert.equal(hand.z, hand.gripPatch.surface.heightAt(hand.x, hand.y));
+  assert.ok(hand.z < spec.depth);
 });

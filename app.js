@@ -13,6 +13,7 @@
   const holdMap = new Map();
   const holdGeometry = window.CLIMBGEN_HOLD_GEOMETRY;
   let spatialView;
+  let catchEnd = null;
   let lastLoadReportAt=-Infinity;
   const loadRows=new Map();
   let analysisView, activeView = 'home';
@@ -109,7 +110,8 @@
         label.addEventListener('click',()=>{
           if(!currentPose?.points[limb])return;
           if(!betaPaused)$('playback-toggle').click();
-          spatialView.focus({...currentPose.points[limb],z:currentPose.depth?.[limb]});
+          spatialView.focusContact(currentPose,limb);
+          updateContactView();
         });
         const value=document.createElement('dd');
         term.append(label);row.append(term,value);rows.append(row);
@@ -126,6 +128,8 @@
   function drawBoard(route = null, activeStep = -1, figure = null) {
     $('focus-climber').disabled = !figure;
     $('focus-hand').disabled = !figure;
+    $('watch-catch').disabled = !figure || !betaTimeline?.segments.some(segment => segment.isHand)
+      || $('board-3d-toggle').disabled || Boolean(poseSolve);
     $('focus-foot').disabled = !figure;
     const step = route?.betaSteps?.[activeStep];
     if (!$('board-3d-canvas').hidden) {
@@ -135,6 +139,7 @@
       const usable=forces && (figure.physics ? physicsBalanced(forces) : ClimbGenIK.usableBalance(forces));
       const display=forces ? {...forces,beta:true,onHold:true,contacts:usable?forces.contacts:[]} : null;
       spatialView.update(route, step?.id, figure, display);
+      updateContactView();
       drawLoadPanel(figure,forces,show);
       return;
     }
@@ -164,6 +169,7 @@
         return;
       }
     }
+    if (!spatial) leaveContact();
     error.hidden = true;
     canvas.hidden = !spatial;
     svg.toggleAttribute('hidden', spatial);
@@ -174,6 +180,31 @@
     const activeStep = currentPose && betaClock.elapsed < betaTimeline?.duration ? betaPlaybackIndex : -1;
     drawBoard(currentProblem, activeStep, currentPose);
   }
+  function updateContactView() {
+    const limb = spatialView?.focusedLimb;
+    $('contact-view').hidden = !limb;
+    $('focus-hand').setAttribute('aria-pressed', String(Boolean(limb?.endsWith('Hand'))));
+    $('focus-foot').setAttribute('aria-pressed', String(Boolean(limb?.endsWith('Foot'))));
+    if (!limb) return;
+    const side = limb.startsWith('left') ? 'Left' : 'Right';
+    const part = limb.endsWith('Hand') ? 'hand' : 'foot';
+    const id = currentPose?.contactIds?.[limb];
+    const label = [side + ' ' + part, id == null ? 'Free' : '#' + id, catchEnd == null ? '' : '¼×'].filter(Boolean).join(' · ');
+    if ($('contact-label').textContent !== label) $('contact-label').textContent = label;
+  }
+  function leaveContact() {
+    if (catchEnd != null && !betaPaused) $('playback-toggle').click();
+    catchEnd = null;
+    if (spatialView?.focusedLimb) spatialView.preset('reset');
+    updateContactView();
+  }
+  $('leave-contact').addEventListener('click', () => {
+    leaveContact();
+    $('board-3d-canvas').focus({preventScroll:true});
+  });
+  $('board-3d-canvas').addEventListener('keydown', event => {
+    if (event.key === 'Home' || event.key === 'Escape') leaveContact();
+  });
   $('board-3d-toggle').addEventListener('click', () => setBoardView($('board-3d-canvas').hidden));
   $('board-3d-forces').addEventListener('change', () => {
     lastLoadReportAt=-Infinity;
@@ -182,6 +213,7 @@
   });
   $('board-3d-tools').addEventListener('click', event => {
     const action = event.target.closest('[data-camera]')?.dataset.camera;
+    if (action === 'reset' || action === 'climber') leaveContact();
     if (action === 'climber' && currentPose) spatialView.focus(currentPose.points.neck, 115, currentPose.depth?.neck);
     else if((action==='hand' || action==='foot') && currentPose) {
       if(!betaPaused)$('playback-toggle').click();
@@ -191,15 +223,18 @@
       const other=preferred.startsWith('left') ? 'right'+part : 'left'+part;
       const inFlight=airborne && preferred===movingLimb;
       const otherPlanted=currentPose.contactIds?.[preferred]==null && currentPose.contactIds?.[other]!=null;
-      const limb=inFlight || otherPlanted ? other : preferred;
+      const previous = spatialView.focusedLimb;
+      const limb = previous === preferred ? other : previous === other ? preferred
+        : inFlight || otherPlanted ? other : preferred;
       spatialView.focusContact(currentPose,limb);
     }
     else if (action === 'closer' || action === 'farther') spatialView.zoom(action === 'closer' ? 0.86 : 1.16);
     else if (action) spatialView.preset(action);
+    updateContactView();
   });
   $('board-3d-canvas').addEventListener('webglcontextlost', () => {
-    setBoardView(false);
     $('board-3d-toggle').disabled = true;
+    setBoardView(false);
     $('board-3d-error').textContent = 'The 3D view closed. Reload the page to reopen it.';
     $('board-3d-error').hidden = false;
   });
@@ -305,6 +340,7 @@
   }
   function renderResult(problem) {
     cancelAnimationFrame(betaFrame);
+    leaveContact();
     currentProblem = problem;
     generatedCount++;
     $('route-title').textContent = problem.name;
@@ -365,6 +401,10 @@
       const last = segment.frameTimes.length - 1;
       const settled = Math.min(last - 1, Math.ceil(last * (segment.catch + (1 - segment.catch) * .7)));
       seekBeta(segment.start + segment.frameTimes[settled]);
+      if (spatialView?.focusedLimb) {
+        spatialView.focusContact(currentPose, step.limb);
+        updateContactView();
+      }
     });
     row.append(button);
     if (step.movementType === 'hand match') row.classList.add('hand-match');
@@ -545,9 +585,11 @@
     const status = $('beta-status');
     if (status.textContent !== message) status.textContent = message;
   }
-  async function playBeta(startIndex = 0, resume = false) {
+  async function playBeta(startIndex = 0, resume = false, stopAt = null) {
     if (!betaResult?.ok || poseSolve) return;
     cancelAnimationFrame(betaFrame);
+    if (!resume) leaveContact();
+    catchEnd = stopAt;
     if (!resume || !betaTimeline) {
       const style = playbackMovement.value;
       const replays = timelines.get(betaResult) || new Map();
@@ -556,6 +598,7 @@
         const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
         const job=new AbortController();
         poseSolve=job;betaPaused=true;betaTimeline=null;
+        $('watch-catch').disabled=true;
         $('beta-button').textContent='Cancel motion preparation';
         $('playback-toggle').disabled=true;$('playback-replay').disabled=true;
         playbackMovement.disabled=true;
@@ -602,7 +645,11 @@
     $('playback-toggle').textContent = 'Pause';
     const tick = (now) => {
       if (betaPaused) return;
-      const elapsed = betaClock.tick(now, Number($('playback-speed').value || 1));
+      const elapsed = betaClock.tick(now, catchEnd != null ? .25 : Number($('playback-speed').value || 1));
+      if (catchEnd != null && elapsed >= catchEnd) {
+        seekBeta(catchEnd);
+        return;
+      }
       showBetaFrame(Math.min(elapsed, betaTimeline.duration));
       if (!betaPaused) betaFrame = requestAnimationFrame(tick);
     };
@@ -611,6 +658,7 @@
   function seekBeta(elapsed, fromSlider = false) {
     if (!betaTimeline || !betaResult) return;
     cancelAnimationFrame(betaFrame);
+    catchEnd = null;
     betaPaused = true;
     $('playback-toggle').textContent = 'Play';
     betaClock.reset(elapsed);
@@ -619,11 +667,29 @@
   playbackPosition.addEventListener('input', () => {
     if (betaTimeline) seekBeta(Number(playbackPosition.value) / 1000 * betaTimeline.duration, true);
   });
+  $('watch-catch').addEventListener('click', () => {
+    if (!betaTimeline || poseSolve) return;
+    const hands = betaTimeline.segments.filter(segment => segment.isHand);
+    const move = hands.find(segment => segment.index >= betaPlaybackIndex) ?? hands.at(-1);
+    if (!move) return;
+    setBoardView(true);
+    if ($('board-3d-canvas').hidden) return;
+    // Playback is time-warped by effort. Locate the approach and settle
+    // in the solved samples instead of assuming constant move speed.
+    const times = move.frameTimes;
+    const timeAt = phase => move.start + times[Math.round(phase * (times.length - 1))];
+    const end = timeAt(Math.min(.99, move.catch + .16));
+    const landing = betaTimeline.sample(end).pose;
+    spatialView.focusContact(landing, move.step.limb);
+    seekBeta(timeAt(Math.max(move.release, move.catch - .16)));
+    playBeta(0, true, end);
+    $('board-3d-canvas').scrollIntoView({block:'nearest'});
+  });
   $('playback-toggle').addEventListener('click', () => {
     if (!betaResult?.ok) return;
     if (betaPaused) {
       if (betaClock.elapsed >= betaTimeline?.duration) playBeta(0);
-      else playBeta(0, true);
+      else playBeta(0, true, catchEnd);
     } else {
       betaPaused = true;
       betaClock.pause();
@@ -753,7 +819,7 @@
     for (const hold of holdMap.values()) {
       const option = document.createElement('option');
       option.value = hold.id;
-      option.textContent = `#${hold.id} · ${hold.profile.material}`;
+      option.textContent = `${hold.difficulty?.shape ?? hold.label} · ${hold.profile.material} · #${hold.id}`;
       select.append(option);
     }
     const preview = () => {
@@ -775,11 +841,15 @@
       if(surface?.outline.length) {
         const span=axis=>Math.max(...surface.outline.map(p=>p[axis]))-Math.min(...surface.outline.map(p=>p[axis]));
         const size=[span(0),span(1),surface.depth].map(inches=>Math.round(inches*25.4/5)*5).join(' × ');
-        $('hold-profile-info').textContent += ` Approximate mounted width × height × depth ${size} mm.`;
+        $('hold-profile-info').textContent += surface.scan
+          ? ` Supplied scan. Mounted width × height × depth ${size} mm.`
+          : ` Estimated width × height × depth ${size} mm. Incut reconstructed from the grip profile.`;
+        if (surface.lightPipeMm) $('hold-profile-info').textContent += ` Mirror guide specifies a ${surface.lightPipeMm} mm light pipe and ${surface.screwCount} screws.`;
       }
     };
     const refresh = () => {
       holdProfileRevision++;
+      leaveContact();
       cancelPoseSolve();
       cancelAnimationFrame(betaFrame);
       betaResult = null; betaAlternatives = []; currentPose = null;
@@ -798,6 +868,15 @@
       preview(); drawBoard(currentProblem);
     };
     select.addEventListener('change', preview);
+    $('inspect-hold-3d').addEventListener('click', () => {
+      leaveContact();
+      if (!betaPaused && currentPose) $('playback-toggle').click();
+      setBoardView(true);
+      if (!$('board-3d-canvas').hidden) {
+        spatialView.focusHold(select.value);
+        $('board-3d-canvas').focus();
+      }
+    });
     $('hold-vectors').addEventListener('change', () => drawBoard(currentProblem, -1, currentPose));
     $('hold-profile-import').addEventListener('change', async (event) => {
       if (generating) { $('hold-profile-status').textContent = 'Wait for generation to finish before importing directions.'; event.target.value = ''; return; }

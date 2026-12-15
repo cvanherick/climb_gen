@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./styles.css?v=be5331d66fcf" />
+    <link rel="stylesheet" href="./styles.css?v=0c5bdfdb66b9" />
   </head>
   <body>
     <div class="app-shell">
@@ -68,6 +68,10 @@
             <div class="board-area">
               <svg id="board-svg" viewBox="0 0 600 620" role="img" aria-label="Authentic TB2 Mirror hold layout with generated route highlighted"></svg>
               <canvas id="board-3d-canvas" tabindex="0" aria-label="Interactive 3D Tension Board" aria-describedby="board-3d-help" hidden></canvas>
+              <div class="contact-view" id="contact-view" hidden>
+                <span id="contact-label"></span>
+                <button id="leave-contact" type="button">Full board</button>
+              </div>
               <div class="board-angle">40° <i>FIXED ANGLE</i></div>
             </div>
             <div id="board-3d-tools" class="board-3d-tools" hidden>
@@ -93,10 +97,11 @@
             </div>
             <p id="board-3d-error" class="board-3d-error" role="status" hidden></p>
             <details class="hold-inspector">
-              <summary>Hold direction references</summary>
+              <summary>Inspect a Mirror hold</summary>
               <p>Screenshot directions are estimates. <a href="./docs/hold-references/tb2_interactive_hold_force_editor.html" target="_blank" rel="noopener">Open direction editor</a>, then import reviewed JSON to refine beta poses.</p>
               <label><input id="hold-vectors" type="checkbox" /> Show route pull directions</label>
               <label>Inspect hold <select id="hold-profile-select"></select></label>
+              <button id="inspect-hold-3d" class="view-button" type="button">Show hold in 3D</button>
               <div class="hold-profile-preview"><div id="hold-profile-crop" role="img" aria-label="Screenshot crop of selected hold"></div><p id="hold-profile-info"></p></div>
               <label>Import reviewed directions or force vectors <input id="hold-profile-import" type="file" accept=".json,application/json" /></label>
               <button id="hold-profile-reset" type="button">Use original estimates</button>
@@ -117,8 +122,9 @@
             <div id="playback-controls" class="playback-controls" hidden>
               <button id="playback-toggle" type="button">Pause</button>
               <button id="playback-replay" type="button">Replay</button>
+              <button id="watch-catch" type="button" disabled>Watch catch · ¼×</button>
               <button id="playback-alternative" type="button" disabled>Alternative beta</button>
-              <label>Speed <select id="playback-speed"><option value="1">1×</option><option value="0.7">0.7×</option><option value="1.4">1.4×</option></select></label>
+              <label>Speed <select id="playback-speed"><option value="0.25">0.25×</option><option value="0.7">0.7×</option><option value="1" selected>1×</option><option value="1.4">1.4×</option></select></label>
               <label class="playback-movement">Replay style <select id="playback-movement">
                 <option value="dynamic">Dynamic</option><option value="static">Static</option>
               </select></label>
@@ -327,8 +333,8 @@
         </section>
       </main>
     </div>
-    <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-vectors.js?v=406372583389"></script><script src="./data/tb2-hold-geometry.js?v=62ab8632bd4c"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-motion-library.js?v=0e4e0578b784"></script><script src="./data/tb2-route-evaluator.js?v=7f83a2e0d51f"></script><script src="./data/tb2-transformer-pool.js?v=770bec8bfbff"></script>
-    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=f00c9857b042"></script><script src="./ik.js?v=e50363836298"></script><script src="./pose_physics.js?v=7a25bee11de8"></script><script src="./motion.js?v=796004e89e0b"></script><script src="./animation.js?v=8add4f74ed07"></script><script src="./board_3d.js?v=f8f061cf158e"></script><script src="./planner.js?v=98910f04fc5b"></script>
+    <script src="./data/tb2-hold-spectrum.js?v=e9ac7adfa09b"></script><script src="./data/tb2-hold-profiles.js?v=c16674ac3438"></script><script src="./data/tb2-hold-vectors.js?v=406372583389"></script><script src="./data/tb2-hold-geometry.js?v=1f457d745c40"></script><script src="./data/tb2-mirror-40.js?v=6a1446fbed0e"></script><script src="./data/tb2-setting-data.js?v=40f370f8df82"></script><script src="./data/tb2-motion-library.js?v=0e4e0578b784"></script><script src="./data/tb2-route-evaluator.js?v=7f83a2e0d51f"></script><script src="./data/tb2-transformer-pool.js?v=770bec8bfbff"></script>
+    <script src="./hold_spectrum.js?v=59163f5eaf04"></script><script src="./hold_profiles.js?v=c8e9b9daee48"></script><script src="./hold_vectors.js?v=9ea9e4e7251f"></script><script src="./route_evaluator.js?v=fd5e3f860050"></script><script src="./route_generator.js?v=f00c9857b042"></script><script src="./ik.js?v=364f7db78982"></script><script src="./pose_physics.js?v=7a25bee11de8"></script><script src="./motion.js?v=796004e89e0b"></script><script src="./animation.js?v=e3d07fa42fd4"></script><script src="./board_3d.js?v=1365fdc878aa"></script><script src="./planner.js?v=98910f04fc5b"></script>
     <script src="./analysis/video_player.js?v=b03b58e6e9d9"></script>
     <script src="./analysis/calibration.js?v=9fa33f54e4b4"></script>
     <script src="./analysis/analysis_model.js?v=3dbc951d0f9a"></script>
@@ -338,6 +344,6 @@
     <script src="./analysis/move_review.js?v=dfb0f5a4de21"></script>
     <script src="./analysis/pose_tracker.js?v=fe29e7ab66db"></script>
     <script src="./analysis/analysis_ui.js?v=62b90ecdb67f"></script>
-    <script src="./app.js?v=b42d53a5fbb4"></script>
+    <script src="./app.js?v=84330008d9ad"></script>
   </body>
 </html>

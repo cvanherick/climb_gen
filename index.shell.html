@@ -68,6 +68,10 @@
             <div class="board-area">
               <svg id="board-svg" viewBox="0 0 600 620" role="img" aria-label="Authentic TB2 Mirror hold layout with generated route highlighted"></svg>
               <canvas id="board-3d-canvas" tabindex="0" aria-label="Interactive 3D Tension Board" aria-describedby="board-3d-help" hidden></canvas>
+              <div class="contact-view" id="contact-view" hidden>
+                <span id="contact-label"></span>
+                <button id="leave-contact" type="button">Full board</button>
+              </div>
               <div class="board-angle">40° <i>FIXED ANGLE</i></div>
             </div>
             <div id="board-3d-tools" class="board-3d-tools" hidden>
@@ -93,10 +97,11 @@
             </div>
             <p id="board-3d-error" class="board-3d-error" role="status" hidden></p>
             <details class="hold-inspector">
-              <summary>Hold direction references</summary>
+              <summary>Inspect a Mirror hold</summary>
               <p>Screenshot directions are estimates. <a href="./docs/hold-references/tb2_interactive_hold_force_editor.html" target="_blank" rel="noopener">Open direction editor</a>, then import reviewed JSON to refine beta poses.</p>
               <label><input id="hold-vectors" type="checkbox" /> Show route pull directions</label>
               <label>Inspect hold <select id="hold-profile-select"></select></label>
+              <button id="inspect-hold-3d" class="view-button" type="button">Show hold in 3D</button>
               <div class="hold-profile-preview"><div id="hold-profile-crop" role="img" aria-label="Screenshot crop of selected hold"></div><p id="hold-profile-info"></p></div>
               <label>Import reviewed directions or force vectors <input id="hold-profile-import" type="file" accept=".json,application/json" /></label>
               <button id="hold-profile-reset" type="button">Use original estimates</button>
@@ -117,8 +122,9 @@
             <div id="playback-controls" class="playback-controls" hidden>
               <button id="playback-toggle" type="button">Pause</button>
               <button id="playback-replay" type="button">Replay</button>
+              <button id="watch-catch" type="button" disabled>Watch catch · ¼×</button>
               <button id="playback-alternative" type="button" disabled>Alternative beta</button>
-              <label>Speed <select id="playback-speed"><option value="1">1×</option><option value="0.7">0.7×</option><option value="1.4">1.4×</option></select></label>
+              <label>Speed <select id="playback-speed"><option value="0.25">0.25×</option><option value="0.7">0.7×</option><option value="1" selected>1×</option><option value="1.4">1.4×</option></select></label>
               <label class="playback-movement">Replay style <select id="playback-movement">
                 <option value="dynamic">Dynamic</option><option value="static">Static</option>
               </select></label>

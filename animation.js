@@ -16,6 +16,22 @@
   const signed = (value, limit) => Math.max(-limit, Math.min(limit, value));
   const wave = (t, start, peak, end) => t < peak
     ? ease((t - start) / (peak - start)) : 1 - ease((t - peak) / (end - peak));
+  // The palm can align with a landing before the pads close on the lip.
+  // Keep sampling the nearby surface on both sides of the contact event.
+  function travellingGrip(segment, moving, reach) {
+    const from = segment.from.gripPatch, to = segment.to.gripPatch;
+    if (!segment.isHand || !(from || to)) return;
+    moving.gripPatch = {
+      ...moving, width: mix(from?.width ?? 4, to?.width ?? 4, reach),
+      surface: (reach < .5 ? from : to)?.surface,
+      proximity: 1 - ease(Math.min(reach, 1 - reach) / .36),
+    };
+  }
+  function fingerClosure(segment, t) {
+    const release = 1 - ease((t - segment.release + .09) / .15);
+    const catchGrip = ease((t - segment.catch + .085) / .21);
+    return Math.max(release, catchGrip);
+  }
   const trackedJoints = ['leftElbow', 'rightElbow', 'leftKnee', 'rightKnee', 'leftWrist', 'rightWrist',
     'leftAnkle', 'rightAnkle', 'leftHand', 'rightHand', 'leftFoot', 'rightFoot', 'pelvis', 'neck', 'head'];
   function jointTravel(a, b, key) {
@@ -280,14 +296,12 @@
         y: mix(segment.from.y, segment.to.y, reachT) + clearance*(segment.isHand ? segment.handDetour : 3.2 * amount),
         z: mix(segment.from.z || 0, segment.to.z || 0, reachT) + segment.wallClearance * segment.stride * clearance,
       } : t <= segment.release ? segment.from : segment.to;
-      if(airborne && segment.isHand && segment.from.gripPatch && segment.to.gripPatch) {
-        moving.gripPatch={...moving,width:mix(segment.from.gripPatch.width,segment.to.gripPatch.width,reachT)};
-      }
+      if (airborne) travellingGrip(segment, moving, reachT);
       frameMap.set('__moving_contact__', moving);
       const frameContacts = { ...segment.contacts, [segment.step.limb]: '__moving_contact__' };
       const motion = { movingLimb: segment.step.limb, supportFoot: segment.supportFoot, load, drive, airborne,
         grip: 1 - wave(t, segment.release - 0.07, segment.release + 0.12, segment.catch + 0.05),
-        gazeTarget: segment.to, attention: wave(t, 0, segment.release, 1) };
+        fingerClosure: fingerClosure(segment, t), gazeTarget: segment.to, attention: wave(t, 0, segment.release, 1) };
       const sag = segment.isHand ? 0 : 4 * amount * clearance;
       torso.y -= gravityDown * sag;
       const hipYaw = mix(segment.before.hipYaw, segment.after.hipYaw, stanceT);
@@ -308,6 +322,7 @@
       }
       const pose=IK.poseAt(torso, frameContacts, frameMap, { bendDirections: bends, motion, jointsOnly, space, overhangDeg, bendOffsets });
       pose.contactIds=t<segment.catch?segment.contacts:segment.step.contacts;
+      if (airborne) pose.contactIds = {...pose.contactIds, [segment.step.limb]:null};
       return pose;
     }
     function sample(elapsed = 0) {
@@ -415,6 +430,11 @@
       // Slow fast joints down: per-interval speed limits, spread to neighbours.
       // Sampled finely, since a repaired track can change quickly in places.
       let priorPose = framePose(segment, 0, true);
+      // Keep the knuckles planted as the wrist rotates. Use the previous
+      // landing so seeking to another move gives the same grip as playback.
+      segment.startGrips = segments.at(-1)?.endGrips ?? {
+        leftHand: priorPose.handFrames.leftHand.u, rightHand: priorPose.handFrames.rightHand.u,
+      };
       const intervals = [], centers=[priorPose.diagnostics.centerOfMass];
       segment.warningSamples=0;
       for (let i = 1; i <= TIMING; i++) {
@@ -430,6 +450,8 @@
         if(diagnostics.maxSegmentResidual>.15 || diagnostics.maxAngleViolationDeg>3 || diagnostics.minArmClearance<-.25)segment.warningSamples++;
         priorPose = nextPose;
       }
+      segment.endGrips = {...segment.startGrips};
+      if (isHand) segment.endGrips[step.limb] = priorPose.handFrames[step.limb].u;
       for (let i = 1; i < intervals.length; i++) intervals[i] = Math.max(intervals[i], intervals[i - 1] * .945);
       for (let i = intervals.length - 2; i >= 0; i--) intervals[i] = Math.max(intervals[i], intervals[i + 1] * .945);
       segment.frameTimes = [0];
@@ -581,14 +603,15 @@
             + (segment.isHand ? 2.4 : 2.4 + 1.2 * segment.highStep) * segment.stride * clearance,
           reachProfiles: [segment.fromProfile, segment.toProfile, reachT],
         };
-        if (segment.isHand && segment.from.gripPatch && segment.to.gripPatch) moving.gripPatch = { ...moving, width: mix(segment.from.gripPatch.width, segment.to.gripPatch.width, reachT) };
+        travellingGrip(segment, moving, reachT);
       } else moving = t <= segment.release ? segment.from : segment.to;
       frameMap.set('__moving_contact__', moving);
       const frameContacts = { ...segment.contacts, [segment.step.limb]: '__moving_contact__' };
       const motion = { movingLimb: segment.step.limb, supportFoot: segment.supportFoot, load: movement?.load??0, drive: movement?.drive??0, airborne,
         grip: 1 - wave(t, segment.release - 0.07, segment.release + 0.12, segment.catch + 0.05),
-        gazeTarget: segment.to, attention: movement?.attention ?? wave(t, 0, segment.release, 1) };
+        fingerClosure: fingerClosure(segment, t), gazeTarget: segment.to, attention: movement?.attention ?? wave(t, 0, segment.release, 1) };
       const { torso, space, bendOffsets: keyedBends } = PosePhysics.inputs(v);
+      if (!jointsOnly) motion.gripAxes = reachT < .5 ? segment.startGrips : segment.endGrips;
       if(movement) {
         torso.x+=movement.x;torso.y+=movement.y;torso.theta+=movement.shoulderRoll;
         space.depth+=movement.depth;space.hipYaw+=movement.hipYaw;space.chestYaw+=movement.chestYaw;
@@ -612,6 +635,10 @@
           motion.supportFoot=motion.freeLimbs.includes(segment.supportFoot) ? null : segment.supportFoot;
           for(const [limb,target] of Object.entries(swing.targets)) {
             const key='__swing_'+limb;
+            const anchor = segment.swing.flight?.anchor;
+            if (limb === segment.swing.flight?.limb && anchor?.gripPatch) {
+              target.gripPatch = { ...target, width: anchor.gripPatch.width, surface: anchor.gripPatch.surface, proximity: 1 - swing.open };
+            }
             frameMap.set(key,target);
             frameContacts[limb]=key;
           }
@@ -640,9 +667,9 @@
         pose.freeLimbs = [...(pose.freeLimbs || []), segment.step.limb];
       }
       pose.contactIds = t < segment.catch ? segment.contacts : segment.step.contacts;
-      if(motion.swinging) {
+      if(motion.swinging || airborne) {
         pose.contactIds={...pose.contactIds};
-        for(const limb of motion.freeLimbs)pose.contactIds[limb]=null;
+        for(const limb of motion.freeLimbs || [])pose.contactIds[limb]=null;
         if(airborne)pose.contactIds[segment.step.limb]=null;
       }
       return pose;

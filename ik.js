@@ -12,7 +12,7 @@
     headRadius: 3.2,
     torsoAngleLimit: 0.48, hipAngleLimit: 0.40,
     pelvisTorsoAngleLimit: 0.18,
-    palmLength: 1.5, fingerLength: 1.58, footLength: 3.4,
+    palmLength: 1.5, fingerLength: 2.62, footLength: 3.4,
 
   });
 
@@ -39,7 +39,7 @@
     hipRotation:[-25,40,-50,75],
     knee:[57,156,38,180], ankle:[-24,28,-55,42],
     spine:[0,28,0,46], neck:[0,18,0,45],
-    fingerMCP:[0,71,0,90], fingerPIP:[0,92,0,108], fingerDIP:[-8,65,-18,80],
+    fingerMCP:[-15,71,-26,90], fingerPIP:[0,92,0,108], fingerDIP:[-8,65,-18,80],
     // Forearm rotation from thumb-up neutral: + supination (palm toward the
     // biceps side), − pronation. Measured only by the physics pose solver.
     forearmRoll:[-60,70,-85,90],
@@ -763,64 +763,88 @@
       const opposition=kind==='pinch' ? 1 : .45;
       return [12+37*opposition*close,10+24*close,7+17*close];
     }
+    // Slopers take a flatter open hand. On edges the proximal joint
+    // stays open while the middle joint curls and the nail tilts back.
+    const follow = close * (.68 + .32 * close);
+    if (kind === 'sloper') return [9 - 6*close, 8 + (29 + digit)*close, 5 + 16*follow];
     const pocket=kind==='pocket' && (digit===1 || digit===4);
     const edge=kind==='edge' || small>.35;
     const power=pocket ? .46*close : close;
-    return [9+(35-16*small+digit*2)*close,8+(edge?76:kind==='jug'?64:49)*power,
-      5+(edge?-15:kind==='sloper'?13:24)*power];
+    return [9 + (edge ? -5 : 7 + digit) * close, 8 + (edge ? 76 : kind==='jug' ? 64 : 49) * power,
+      5 + (edge ? -15 : 24) * follow * (pocket ? .46 : 1)];
   }
   function digitChain(digit,parameters) {
-    const {hand,palm,across,inward,sign,grip,width,surface,angles,scale,board}=parameters;
+    const {hand,palm,across,sign,grip,surface,angles,scale,board}=parameters;
     const thumb=digit.name==='thumb';
-    const splay=(1-grip)*digit.spread*.22;
-    const spread=thumb ? digit.spread : digit.spread*Math.min(1,width/2.1);
-    const base=addScaled(addScaled(hand,palm,thumb?-1.0:-.57),across,sign*(spread+splay));
-    const opposition=thumb ? sign*(.33-.58*grip) : -sign*splay;
-    const forward=unit(palm.map((p,i)=>p+opposition*across[i]));
-    const inwardAxis=unit(inward.map((p,i)=>p-dot(inward,forward)*forward[i]));
-    const engaged=clamp((grip-.15)/.35,0,1);
-    if(surface?.heightAt && engaged>0)base.z+=engaged*Math.max(0,surface.heightAt(base.x,base.y)+.23-base.z);
-    const chain=[base], solution=[];
-    let curl=0;
-    for (const [joint,fraction] of digit.fractions.entries()) {
-      const length=scale*digit.length*fraction;
-      const at=chain.at(-1);
-      const next=angle=>addScaled(at,forward.map((p,i)=>p*Math.cos(angle)+inwardAxis[i]*Math.sin(angle)),length);
-      let angle=curl+angles[joint]*RAD;
-      const surfaceFloor=surface && grip>.55 ? Math.max(.07,hand.z-surface.depth*.62-surface.recess) : .07;
-      const clears=nextAngle=>{
-        if(!board)return true;
-        const point=next(nextAngle);
-        if(!surface?.heightAt || engaged===0)return point.z>=Math.min(at.z,surfaceFloor);
-        return [.4,.72,1].every(t=>{
-          const probe=addScaled(at,vector(at,point),t);
-          return probe.z>=engaged*(surface.heightAt(probe.x,probe.y)+.1);
-        });
-      };
-      // Start from the tightest allowed extension if a straight digit would
-      // still clip the hold. DIP extension stays within the joint limit.
-      const min=curl+(joint===2 && !thumb ? -17*RAD : 0);
-      if(!clears(angle)) {
-        if(clears(min)) {
-          // Reduce only this joint's curl at a surface. Segment lengths and
-          // the base on the palm remain invariant as the finger opens.
-          let clear=min,blocked=angle;
-          for(let i=0;i<8;i++) {
-            const middle=(clear+blocked)/2;
-            if(clears(middle))clear=middle;
-            else blocked=middle;
-          }
-          angle=clear;
-        } else if(surface?.heightAt && engaged>0) {
-          angle=min;
+    const proximity = surface?.heightAt ? parameters.proximity : 0;
+    // Keep a knuckle-width gap even on narrow edges. Outside digits can
+    // drape past the edge instead of stacking on top of the middle fingers.
+    const spacing = 1.67 + .28 * (1 - grip);
+    const offset = sign * digit.spread * spacing;
+    const axis = parameters.gripAxis ?? palm;
+    const flat = Math.hypot(axis[0], axis[1]) > .05 ? unit([axis[0], axis[1], 0]) : surface?.lipDirection || [0,1,0];
+    const along = slerp(palm, flat, proximity);
+    const lateral = slerp(across, [flat[1], -flat[0], 0], proximity);
+    const normal = unit(cross(along, lateral));
+    const edge = surface?.kind === 'edge' ? proximity : 0;
+    const root = addScaled(hand, along, thumb ? -1.36 : -.46 - .18 * Math.abs(offset) - .28 * edge);
+    const base = addScaled(root, lateral, thumb ? offset * .78 : offset);
+    const radius = thumb ? .34 : digit.name === 'little' ? .24 : .285;
+    if (board) {
+      const height = surface?.heightAt?.(base.x, base.y) || 0;
+      const arch = thumb ? .58 : .85 - .16 * offset ** 2 - .21 * edge;
+      base.z = Math.max(radius, height + radius, base.z + proximity * arch);
+    }
+    // The thumb sweeps out of the palm and then rotates back towards the
+    // opposing pads. Its flexion plane is distinct from the four fingers.
+    const pinch = surface?.kind === 'pinch' ? proximity : 0;
+    const fan = thumb ? -sign * (1.44 - grip * (.47 - .33 * pinch)) : offset * (.14 - .18 * grip);
+    const forward = unit(along.map((v,i) => v + fan * lateral[i]));
+    const opposition = thumb ? sign * grip * (.85 + .62 * pinch) : 0;
+    const bend = normal.map((v,i) => v + opposition * lateral[i]);
+    const inwardAxis = unit(bend.map((v,i) => v - dot(bend,forward) * forward[i]));
+    const lengths = digit.fractions.map(fraction => scale * digit.length * fraction);
+    // Fit all three bones together. Opening at the base lets the fingertip
+    // hook the far side even when the middle knuckle must clear the crown.
+    function trace(pitch, flex) {
+      const joints = [base];
+      const solution = [pitch, angles[1] * flex, angles[2] * flex];
+      let curl = 0;
+      for (let i = 0; i < lengths.length; i++) {
+        curl += solution[i] * RAD;
+        const direction = forward.map((v,j) => v * Math.cos(curl) + inwardAxis[j] * Math.sin(curl));
+        joints.push(addScaled(joints[i], direction, lengths[i]));
+      }
+      const dorsal = forward.map((v,i) => v * Math.sin(curl) - inwardAxis[i] * Math.cos(curl));
+      return { name: digit.name, joints, angles: solution, dorsal, radius };
+    }
+    function clears({joints}) {
+      for (let i = 1; i < joints.length; i++) {
+        const pad = radius * (1 - .075 * i);
+        if (joints[i].z < pad) return false;
+        if (!surface?.heightAt) continue;
+        const start = joints[i-1], delta = vector(start, joints[i]);
+        for (const fraction of [.25,.5,.75,1]) {
+          const p = addScaled(start, delta, fraction);
+          if (p.z > surface.depth + pad) continue;
+          if (surface.occupiedAt ? surface.occupiedAt(p.x, p.y, p.z, pad)
+            : p.z < surface.heightAt(p.x, p.y) + pad) return false;
         }
       }
-      solution.push((angle-curl)*DEG);
-      chain.push(next(angle));
-      curl=angle;
+      return true;
     }
-    const dorsal=forward.map((component,i)=>component*Math.sin(curl)-inwardAxis[i]*Math.cos(curl));
-    return {name:digit.name,joints:chain,angles:solution,dorsal};
+    const desired = trace(angles[0], 1);
+    if (!board || clears(desired)) return desired;
+    // Extend the first joint before relaxing the remaining joints. Use one
+    // continuous parameter so contact changes smoothly while scrubbing.
+    const opened = t => trace(angles[0] - (angles[0] + 26) * Math.min(1, t), Math.min(1, 2 - t));
+    let blocked = 0, clear = 2;
+    for (let i = 0; i < 11; i++) {
+      const mid = (blocked + clear) / 2;
+      if (clears(opened(mid))) clear = mid;
+      else blocked = mid;
+    }
+    return opened(clear);
   }
   function extremities(pose, body, motion, jointsOnly) {
     pose.hands = {}; pose.feet = {};
@@ -829,7 +853,8 @@
       const contact = pose.points[side + 'Hand'], elbow = pose.points[side + 'Elbow'];
       const toe = pose.points[side + 'Foot'], knee = pose.points[side + 'Knee'];
       if (contact && elbow) {
-        const grip = motionGrip(motion,side+'Hand');
+        const grip = motion?.movingLimb === side+'Hand' && motion.fingerClosure != null
+          ? motion.fingerClosure : motionGrip(motion,side+'Hand');
         const hand3d={...contact,z:pose.depth?.[side+'Hand']};
         const frame=pose.handFrames?.[side+'Hand'];
         const wrist = frame ? frame.wrist : twoBone({...elbow,z:pose.depth?.[side+'Elbow']},hand3d,body.lowerArm,body.palmLength,sign,-.72);
@@ -843,11 +868,10 @@
         const digits=[];
         if (!jointsOnly) {
           const palm=frame ? frame.u : unit(vector(wrist,hand3d));
-          const across=frame ? unit(cross(frame.n,frame.u)) : unit(Math.hypot(palm[0],palm[1])>.001?[-palm[1],palm[0],0]:[1,0,0]);
-          const inward=frame ? frame.n : unit(cross(across,palm));
+          const across=frame ? unit(cross(frame.n,frame.u)) : unit(Math.hypot(palm[0],palm[1])>.001?[palm[1],-palm[0],0]:[1,0,0]);
           for (const [index,angles] of flexion.entries()) {
-            const digit=digitChain(HAND_DIGITS[index],{hand:hand3d,palm,across,inward,sign,grip,width,surface:patch?.surface,
-              angles,scale:body.fingerLength,board:Boolean(pose.depth)});
+            const digit=digitChain(HAND_DIGITS[index],{hand:hand3d,palm,across,sign,grip,proximity:patch?.proximity ?? 1,surface:patch?.surface,
+              gripAxis:motion?.gripAxes?.[side+'Hand'],angles,scale:body.fingerLength,board:Boolean(pose.depth)});
             digits.push(digit);
             fingers.push(digit.joints);
             flexion[index]=digit.angles;
