@@ -13,7 +13,10 @@
     return [['Shoulder','Elbow'],['Elbow','Wrist'],['Wrist','Hand'],['Shoulder','Hip'],
       ['Hip','Knee'],['Knee','Ankle'],['Ankle','Foot'],['Ankle','Heel'],['Heel','Foot']].map(pair=>pair.map(key=>side+key));
   }).concat([['leftShoulder','rightShoulder'],['leftHip','rightHip'],['head','neck']]);
-  const confidence = p => p?.confidence ?? p?.visibility ?? 0;
+  const confidence = p => {
+    const score=Math.min(p?.confidence ?? p?.visibility ?? 0,p?.presence ?? 1);
+    return Number.isFinite(score) ? clamp(score,0,1) : 0;
+  };
   const clamp = (x, a, b) => Math.max(a,Math.min(b,x));
   const lerp = (a,b,t) => a+(b-a)*t;
   const mix = (a,b,t) => a && b ? {x:lerp(a.x,b.x,t),y:lerp(a.y,b.y,t),z:lerp(a.z??0,b.z??0,t),
@@ -31,7 +34,14 @@
     return out;
   }
   function smooth(raw) {
-    const converted = raw.map(({t,image,world})=>({ t,image:named(image),world:named(world) }));
+    const converted = raw.map(({t,image,world,contactPoints})=>{
+      const points=named(image);
+      if(points && contactPoints)for(const limb of limbs) {
+        const observation=contactPoints[limb];
+        if(observation)points[limb]={...observation,z:points[limb].z};
+      }
+      return {t,image:points,world:named(world)};
+    });
     return converted.map((frame,i)=> {
       if (!frame.image) return frame;
       const output = { t:frame.t };
@@ -138,6 +148,15 @@
     return {center,velocity,acceleration,speed:velocity && Math.hypot(velocity.x*aspect,velocity.y),
       angles:frame.world ? angles(frame.world) : null};
   }
+  function observedBetween(frames,key,start,end) {
+    let previous=start, seen=false;
+    for(let i=lowerBound(frames,start,f=>f.t);i<frames.length && frames[i].t<=end;i++) {
+      const {t,image}=frames[i];
+      if(t-previous>.21 || confidence(image?.[key])<.55)return false;
+      seen=true; previous=t;
+    }
+    return seen && end-previous<=.21;
+  }
   function detectContacts(frames,calibration,holds,geometry={},duration=frames.at(-1)?.t??0) {
     if (!calibration) return [];
     const candidates=[...holds].map(([id,h])=>{
@@ -160,7 +179,11 @@
         const point=image?.[limb];
         const usable=confidence(point)>=.38;
         const p=usable ? calibration.unproject(point.x,point.y) : null;
-        const velocity=p && previous && t-previous.t<=.22 ? Math.hypot(p.x-previous.x,p.y-previous.y)/(t-previous.t) : 0;
+        // Reacquiring the same hold after an occlusion starts new evidence.
+        if (!p || !previous || t-previous.t>.21) {
+          close(); pending=null;
+        }
+        const velocity=p && previous && t-previous.t<=.21 ? Math.hypot(p.x-previous.x,p.y-previous.y)/(t-previous.t) : 0;
         previous=p ? {...p,t} : null;
         let best=null,bestScore=Infinity,runnerUp=Infinity;
         if (p && velocity<34) for (const candidate of candidates) {
@@ -169,13 +192,15 @@
           else runnerUp=Math.min(runnerUp,distance);
         }
         if (bestScore>1) best=null;
-        const ambiguity=best ? .20*(1-clamp((runnerUp-bestScore)/.30,0,1)) : 0;
+        // A precise landmark between two equally plausible holds still needs review.
+        const ambiguity=best ? .45*(1-clamp((runnerUp-bestScore)/.30,0,1)) : 0;
         if (active && p && velocity<44) {
           const distance=Math.hypot(p.x-active.hold.x,p.y-active.hold.y)/(2+active.hold.radius);
           // Keep the current hold through small bounces, but require a
           // clearer match before a nearby hold can displace it.
           if (distance<1.12 && (!best || best.id===active.id || bestScore+.27>=distance)) {
-            active.end=t; active.sum+=confidence(point)*(1-.48*distance-ambiguity); active.count++;
+            const penalty=best && best.id!==active.id ? .45 : ambiguity;
+            active.end=t; active.sum+=confidence(point)*(1-.48*distance-penalty); active.count++;
             pending=null;
             continue;
           }
@@ -189,10 +214,28 @@
           active=pending; pending=null;
         }
       }
-      if (active && duration-active.end<.15) active.end=duration;
+      if (active && active.end===frames.at(-1).t && duration-active.end<.15) active.end=duration;
       close();
     }
     return intervals.sort((a,b)=>a.start-b.start);
+  }
+  // The editor shows milliseconds. Preserve untouched camera timestamps so a
+  // correction cannot split off a fraction of a frame as another contact.
+  function preciseEdit(edit,original) {
+    const result={...edit};
+    if(original?.limb===edit.limb) for (const edge of ['start','end']) {
+      if(Number(original[edge].toFixed(3))===edit[edge]) result[edge]=original[edge];
+    }
+    return result;
+  }
+  function projectedHold(click,calibration,holds,width,height) {
+    let nearest=null, distance=14;
+    for(const [id,h] of holds) {
+      const p=calibration.project(h.x,h.y,h.z??0);
+      const d=Math.hypot((p.x-click.x)*width,(p.y-click.y)*height);
+      if(d<distance) {distance=d;nearest=id;}
+    }
+    return nearest;
   }
   function editContacts(intervals, edit) {
     const {limb,start,end,id}=edit;
@@ -239,7 +282,7 @@
     }
     return stances.map(({key,...stance})=>stance);
   }
-  const api={limbs,poseKeys,links,confidence,smooth,sample,centerOfMass,motion,motionAt,detectContacts,editContacts,contactAt,reliableContact,contactsToReview,contactStances,clamp,lerp};
+  const api={limbs,poseKeys,links,confidence,smooth,sample,centerOfMass,motion,motionAt,observedBetween,detectContacts,projectedHold,preciseEdit,editContacts,contactAt,reliableContact,contactsToReview,contactStances,clamp,lerp};
   root.ClimbGenAnalysisModel=api;
   if (typeof module==='object' && module.exports) module.exports=api;
 })(globalThis);

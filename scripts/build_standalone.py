@@ -10,6 +10,7 @@ dataset = (ROOT / "data/tb2-mirror-40.js").read_text()
 transformer_pool = (ROOT / "data/tb2-transformer-pool.js").read_text()
 setting_data = (ROOT / "data/tb2-setting-data.js").read_text()
 motion_library = (ROOT / "data/tb2-motion-library.js").read_text()
+move_prior = (ROOT / "data/tb2-move-prior.js").read_text()
 route_evaluator_data = (ROOT / "data/tb2-route-evaluator.js").read_text()
 spectrum = (ROOT / "data/tb2-hold-spectrum.js").read_text()
 spectrum_api = (ROOT / "hold_spectrum.js").read_text()
@@ -30,10 +31,10 @@ image_data = {
 image_data["holdAtlas"] = "data:image/webp;base64," + base64.b64encode((ROOT / "assets/tb2-hold-crops-atlas.webp").read_bytes()).decode("ascii")
 replacements = {
     "<!-- INLINE_STYLES -->": f"<style>\n{styles}\n</style>",
-    "<!-- INLINE_DATA -->": f"<script>\n{dataset}\n{transformer_pool}\n{setting_data}\n{motion_library}\n{spectrum}\n{profiles}\n{hold_vectors_data}\n{hold_geometry}\n{route_evaluator_data}\nwindow.CLIMBGEN_ASSETS = {json.dumps(image_data, separators=(',', ':'))};\n</script>",
+    "<!-- INLINE_DATA -->": f"<script>\n{dataset}\n{transformer_pool}\n{setting_data}\n{motion_library}\n{move_prior}\n{spectrum}\n{profiles}\n{hold_vectors_data}\n{hold_geometry}\n{route_evaluator_data}\nwindow.CLIMBGEN_ASSETS = {json.dumps(image_data, separators=(',', ':'))};\n</script>",
     "<!-- INLINE_MODELS -->": f"<script>\n{spectrum_api}\n{hold_profiles}\n{hold_vectors}\n{route_evaluator}\n{route_generator}\n{models}\n</script>",
     "<!-- INLINE_APP -->": f"<script>\n{app}\n</script>",
-    "<!-- INLINE_ANALYSIS -->": "<script>\n" + "\n".join(
+    "<!-- INLINE_ANALYSIS -->": "<script>\n/* RTMLib license\n" + (ROOT / "analysis" / "RTMLIB-LICENSE.txt").read_text() + "*/\n" + "\n".join(
         (ROOT / "analysis" / name).read_text() for name in ANALYSIS_SCRIPTS
     ) + "\n</script>",
 }

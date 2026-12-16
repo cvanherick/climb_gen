@@ -8,6 +8,61 @@ const Motion = require('../motion');
 const IK = require('../ik');
 const Board = require('../board_3d');
 
+test('supported transfers follow the measured cadence with smooth release and placement',()=>{
+  const move={technique:'foot placement',kind:'foot',geometry:[.7,.7],side:1,stride:.8,highStep:0};
+  const hand={...move,kind:'hand',technique:'controlled reach'};
+  assert.equal(Motion.transferProfile(move,{}),null);
+  for(const technique of ['flag','foot recovery','deadpoint (approximate)']){
+    assert.equal(Motion.transferProfile({...move,technique}),null);
+  }
+  move.transfer=Motion.transferProfile(move);
+  assert.ok(move.transfer.ms>Motion.transferProfile(hand).ms);
+  const {release,catch:end,duration}=Motion.timing(move,1400,move.transfer);
+  assert.ok(0<release && release<end && end<1 && duration>0);
+  const sample=t=>Motion.frame(move,null,t,release,end);
+  assert.equal(sample(release).reach,0);
+  assert.equal(sample(end).reach,1);
+  assert.ok(sample(release+.0001).reach<1e-7 && 1-sample(end-.0001).reach<1e-7);
+  const mid=sample((release+end)/2);
+  assert.ok(mid.reach>.5 && mid.reach<.57 && mid.clearancePhase<mid.reach);
+  for(let i=1;i<=100;i++)assert.ok(sample(i/100).reach>=sample((i-1)/100).reach);
+});
+
+test('damped body interpolation smooths a bend reversal and preserves both stances',()=>{
+  const raw=Array.from({length:33},(_,i)=>[i/32, i===17 ? 1 : 0]);
+  const filtered=Motion.springTrack(raw,1650);
+  assert.ok(filtered[17][1]>0 && filtered[17][1]<.7);
+  const sample=Motion.bodySpline(filtered);
+  assert.deepEqual(sample(0),raw[0]);
+  assert.deepEqual(sample(1),raw.at(-1));
+  assert.ok(Math.abs(sample(.00001)[0])<1e-9);
+  assert.ok(Math.abs(sample(.99999)[0]-1)<1e-9);
+  const initial=sample(.42);
+  sample(.97);
+  assert.deepEqual(sample(.42),initial);
+  const [x,v]=Motion.springStep(0,0,1,50,40);
+  const steps=Motion.springStep(x,v,1,50,40);
+  Motion.springStep(0,0,1,50,80).forEach((value,i)=>assert.ok(Math.abs(value-steps[i])<1e-10));
+});
+
+test('measured trunk and pelvis rotation follow the stepping side and disappear at contact boundaries',()=>{
+  const move={kind:'foot',category:'high',technique:'high step',stride:.9,side:1};
+  const prior=Motion.prior(move,true);
+  const sample=(side,t)=>Motion.frame({...move,side},prior,t,.28,.78);
+  assert.ok(prior.row.observations>=8);
+  assert.ok(sample(1,.55).hipRoll>.01);
+  assert.equal(sample(1,.55).hipRoll,-sample(-1,.55).hipRoll);
+  assert.equal(sample(1,.55).shoulderRoll,-sample(-1,.55).shoulderRoll);
+  for(const t of [0,1])assert.ok(Math.abs(sample(1,t).hipRoll)<1e-10);
+});
+
+test('launch scoring discourages pushing off the mat and caps the speed bonus',()=>{
+  const score=(speed,onFloor)=>Motion.launchReward(.55,speed,-.4,onFloor);
+  assert.ok(score(1,false)>score(0,false));
+  assert.ok(score(2,true)<score(0,false));
+  assert.equal(score(2,false),score(99,false));
+});
+
 test('a hand match lands on its own part of the hold and replay preparation can be cancelled', async () => {
   const placements = new Map([
     ['match', { x: -6, y: 67, z: 1.5, gripPatch: { x: -6, y: 67, z: 1.5, width: 6,
@@ -234,6 +289,11 @@ test('a hand reach shifts weight off the hand before release, and a foot lifts b
   const timeline = Animation.create(plan, raised);
   const [reach, step] = timeline.segments;
   const sample = (segment, t) => timeline.sample(segment.start + t * segment.duration).pose;
+  const before=sample(reach,1-1e-6).motion.gazeTarget;
+  const after=sample(step,1e-6).motion.gazeTarget;
+  assert.ok(Math.hypot(before.x-after.x,before.y-after.y)<.001);
+  assert.ok(before.y<reach.to.y && before.y>step.to.y);
+  assert.ok(Math.abs(sample(step,step.release).motion.gazeTarget.y-step.to.y)<.001);
   const loaded = sample(reach, reach.release - 0.01), airborne = sample(reach, 0.5);
   assert.deepEqual(loaded.points.rightHand, wall.rh);
   assert.equal(loaded.depth.rightHand, depths.rh);

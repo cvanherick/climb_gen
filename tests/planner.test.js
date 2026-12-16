@@ -64,6 +64,16 @@ test('planner is deterministic on a bundled TB2 community route', () => {
   assert.equal(a.finalContacts.rightHand, finish);
 });
 
+test('a nearby high step is saved for later when there is room to start lower', () => {
+  const specs = [['start',5,0,40],['lf',8,-10,8],['rf',8,34,8],['high',8,10,33],
+    ['middle',6,-8,55],['finish',7,0,78]];
+  const placements=new Map(specs.map(([id,,x,y])=>[id,{id,x,y}]));
+  const plan=Planner.plan({holds:specs.map(([id,role])=>({id,role}))},placements);
+  assert.ok(plan.ok,plan.reason);
+  assert.equal(plan.initialContacts.leftFoot,'lf');
+  assert.equal(plan.initialContacts.rightFoot,'rf');
+});
+
 test('beta starts on marked toes, covers each hand move, and controls both finish holds', () => {
   const specs = [
     ['start', 5, 0, 32], ['lf', 8, -10, 8], ['rf', 8, 10, 8],

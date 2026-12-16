@@ -23,7 +23,7 @@
     const depthVotes=[];
     for (const c of contacts) {
       const h=IK.contactAnchor(c.limb,holds.get(c.id));
-      if (!h || !relative[c.limb] || c.confidence<.42) continue;
+      if (!h || !relative[c.limb] || !M.reliableContact(c) || (c.source!=='manual' && M.confidence(p[c.limb])<.55)) continue;
       locks.set(c.limb,[h.x,h.y,h.z??0]);
       depthVotes.push((h.z??0)-relative[c.limb][2]);
     }
@@ -72,8 +72,9 @@
     const boneError=Math.max(...bones.map(([a,b,length])=>Math.abs(Math.hypot(...delta(positions[a],positions[b]))-length*size)));
     const points=Object.fromEntries(Object.entries(landmarks).map(([key,{x,y}])=>[key,{x,y}]));
     const jointDepth=Object.fromEntries(Object.entries(landmarks).map(([key,{z}])=>[key,z]));
+    const unseenLimbs=M.limbs.filter(limb=>!locks.has(limb) && M.confidence(p[limb])<.55);
     return {points,depth:jointDepth,depthHint:depth,quality:M.clamp(quality-fitError/size*1.6,.05,.88),fitError,boneError,
-      diagnostics:{centerOfMass}, contactLimbIds:[...locks.keys()]};
+      diagnostics:{centerOfMass,unseenLimbs}, contactLimbIds:[...locks.keys()]};
   }
   function forcePose(pose,active,holds) {
     const points={...pose.points};
@@ -88,12 +89,13 @@
       && balance.torqueResidual<=2.2 && balance.contacts.every(c=>c.magnitude<=1.8));
   }
   function estimate(pose, active, holds, motion, previous, time, aspect=1) {
-    if (!pose || pose.quality<.51 || pose.boneError>4.5 || !(motion?.center?.confidence>=.59)) {
+    if (!(pose?.quality>=.51) || !(pose.boneError<=4.5) || !(motion?.center?.confidence>=.59)) {
       return {status:'Pose confidence too low'};
     }
-    if (motion?.speed==null || !motion.acceleration) return {status:'Motion unclear'};
+    if (![motion.speed,motion.acceleration?.x,motion.acceleration?.y].every(Number.isFinite)) return {status:'Motion unclear'};
     if (motion.speed>.15 || Math.hypot(motion.acceleration.x*aspect,motion.acceleration.y)>.8) return {status:'Moving too quickly for static forces'};
-    if (active.length<2 || active.some(c=>!M.reliableContact(c) || !pose.contactLimbIds.includes(c.limb))) {
+    // An unseen limb may still be supporting weight outside the inferred stance.
+    if (pose.diagnostics.unseenLimbs?.length || active.length<2 || active.some(c=>!M.reliableContact(c) || !pose.contactLimbIds.includes(c.limb))) {
       return {status:'Contact confidence too low'};
     }
     const wallAngle=40*Math.PI/180;
@@ -114,6 +116,7 @@
   function build(frames,motion,calibration,contacts,holds,height,aspect=1) {
     let prior, depth;
     return frames.map((frame,i)=>{
+      if (i && frame.t-frames[i-1].t>.21) prior=depth=undefined;
       const active=M.contactAt(contacts,frame.t);
       const pose=fit(frame,calibration,active,holds,height,depth);
       depth=pose?.depthHint;
@@ -155,7 +158,7 @@
   function summarize(samples,contacts,holds,focalKnown=false) {
     const series=new Map(), limits=new Map();
     let supported=0;
-    for (const sample of samples) {
+    for (const [index,sample] of samples.entries()) {
       if (!sample.forces.balance) {
         const reason=sample.forces.status;
         limits.set(reason,(limits.get(reason)??0)+1);
@@ -167,10 +170,11 @@
         if (!force) continue;
         const key=contact.limb+':'+contact.id;
         if (!series.has(key)) series.set(key,[]);
-        series.get(key).push({sample,contact,load:magnitude(force.force)});
+        series.get(key).push({index,sample,contact,load:magnitude(force.force)});
       }
     }
-    const continuous=(a,b)=>a.contact===b.contact && a.sample.key===b.sample.key && b.sample.t-a.sample.t<=.18;
+    const continuous=(a,b)=>b.index===a.index+1 && a.contact===b.contact && a.sample.key===b.sample.key
+      && b.sample.t>a.sample.t && b.sample.t-a.sample.t<=.18;
     const rows=[];
     for (const entries of series.values()) {
       let peak=null, index=-1;

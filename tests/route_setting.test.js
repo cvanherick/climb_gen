@@ -4,6 +4,32 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const Generator = require('../route_generator');
 
+test('next-move model matches the offline network and uses the requested style and grade', () => {
+  const predict=Generator.movePredictor(globalThis.CLIMBGEN_MOVE_PRIOR);
+  const path=[{x:0,y:24},{x:-8,y:40},{x:8,y:52}];
+  const distribution=(style,grade='V5')=>predict(path,2,5,16,grade,style);
+  const steady=distribution('static'),launch=distribution('dynamic');
+  const long={x:16,y:84};
+  // Log probabilities calculated separately with NumPy on the exported weights.
+  assert.ok(Math.abs(steady(long)+5.863984566)<1e-6);
+  assert.ok(Math.abs(launch(long)+4.104436448)<1e-6);
+  assert.ok(steady(long)<launch(long));
+  assert.notEqual(steady(long),distribution('static','V9')(long));
+  let mass=0;
+  for(let dx=-5;dx<=5;dx++)for(let dy=-1;dy<=6;dy++){
+    mass+=Math.exp(steady({x:8+dx*8,y:52+dy*8}));
+  }
+  assert.ok(Math.abs(mass-1)<1e-8);
+  assert.equal(Generator.movePredictor(null),null);
+  assert.equal(Generator.movePredictor({version:1,layers:[]}),null);
+});
+
+test('the movement model uses board-relative displacements independent of horizontal offset',()=>{
+  const predict=Generator.movePredictor(globalThis.CLIMBGEN_MOVE_PRIOR);
+  const at=x=>predict([{x,y:28},{x:x+8,y:44}],1,4,0,'V4','cross')({x:x+24,y:52});
+  assert.equal(at(-30),at(30));
+});
+
 test('movement phrases distinguish a turn, a traverse and a reach with a recovery', () => {
   const line = coordinates => coordinates.map(([x, y]) => ({ x, y }));
   const turn = line([[0, 8], [16, 18], [0, 30], [2, 42]]);

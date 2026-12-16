@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const Calibration = require('../analysis/calibration');
 const Video = require('../analysis/video_player');
 const Model = require('../analysis/analysis_model');
+const PoseSource = require('../analysis/pose_source');
+const WholeBodyPose = require('../analysis/whole_body_pose');
 const Reconstruction = require('../analysis/reconstruction');
 const Physics = require('../pose_physics');
 const { prepareReview } = require('../scripts/import_tb2_reviews.cjs');
@@ -14,6 +16,80 @@ const square=[{x:.1,y:.1},{x:.9,y:.1},{x:.9,y:.9},{x:.1,y:.9}];
 const projectCorners=[[.12,.05],[.9,.18],[.78,.8],[.16,.91]].map(([x,y])=>({x,y}));
 const point=(x,y,z=0)=>({x,y,z,confidence:.98});
 const close=(actual,expected,epsilon=1e-7)=>assert.ok(Math.abs(actual-expected)<epsilon,`${actual} != ${expected}`);
+
+test('Cruxes caches restore matching image and world samples and reject another clip',()=>{
+  const pose=Array.from({length:33},()=>({x:.5,y:.5,z:0,visibility:.9,presence:.8}));
+  const clip={name:'tb2.mp4',size:914,width:640,height:480,duration:1};
+  const cache={cache_version:1,video:{file_name:clip.name,file_size_bytes:clip.size,width:clip.width,height:clip.height,fps:12,frame_count:12},
+    frames:Array(12).fill(pose),world_frames:Array(12).fill(pose)};
+  cache.frames[5]=null;cache.world_frames[5]=null;
+  const rows=PoseSource.importCruxes(cache,clip,{start:.25,end:.75});
+  assert.equal(rows[0].t,.25);
+  assert.equal(rows.at(-1).t,.75);
+  assert.equal(rows[2].image,null);
+  assert.equal(rows[0].world[0].confidence,.8);
+  assert.throws(()=>PoseSource.importCruxes(cache,{...clip,size:915},{start:0,end:1}),/does not match/);
+});
+
+test('pose association survives detector reordering and leaves a gap instead of switching people',()=>{
+  function person(x) {
+    const image=Array.from({length:33},()=>({x,y:.5,visibility:.94,presence:.95}));
+    for(const k of [11,12])image[k].y=.36;
+    for(const k of [23,24])image[k].y=.58;
+    return image;
+  }
+  const follow=PoseSource.selectClimber(), climber=person(.42), bystander=person(.88);
+  assert.equal(follow({landmarks:[climber,bystander]},0).image,climber);
+  const next=person(.44);
+  assert.equal(follow({landmarks:[bystander,next]},.08).image,next);
+  assert.equal(follow({landmarks:[bystander]},.16).image,null);
+  assert.equal(follow({landmarks:[next,bystander]},.24).image,next);
+});
+
+test('visible limb trajectories skip occlusions and report tracking coverage separately',()=>{
+  const frames=[0,.1,.2,.3,.4,.5,.6].map((t,i)=>({t,image:i>=2&&i<=5?null:{
+    pelvis:point(.3,.5),neck:point(.3,.4),leftHand:point(.3+t,.3),rightHand:point(.4,.3),
+  }}));
+  const segments=PoseSource.trail(frames,'leftHand',.6,1);
+  assert.equal(segments.length,1);
+  close(segments[0].speed,1);
+  assert.deepEqual(PoseSource.coverage(frames,{end:.7}),{torso:43,hands:43,feet:0,gap:{start:.2,end:.6}});
+});
+
+test('whole-body SimCC bins map through a padded crop into the original video',()=>{
+  const image=Array.from({length:33},()=>point(.08,.42));
+  image[11]=point(.04,.3); image[24]=point(.16,.62);
+  const crop=WholeBodyPose.cropFor(image,720,1280);
+  assert.ok(crop.x<0);
+  close(crop.width/crop.height,192/256);
+  const x=new Float32Array(133*384),y=new Float32Array(133*512);
+  x[99*384+192]=.8; y[99*512+384]=.7;
+  const tip=WholeBodyPose.decode(x,y,crop)[99];
+  close(tip.x,(crop.x+crop.width*.5)/720);
+  close(tip.y,(crop.y+crop.height*.75)/1280);
+  close(tip.score,.7);
+  assert.throws(()=>WholeBodyPose.decode(x,new Float32Array(64),crop),/Unexpected/);
+});
+
+test('whole-body tracking refines visible contacts only when it matches the tracked torso',()=>{
+  const image=Array.from({length:33},()=>point(.5,.5));
+  for(const [index,x,y] of [[11,.43,.3],[12,.57,.3],[23,.45,.55],[24,.55,.55],[15,.4,.31]])image[index]=point(x,y);
+  const body=Array(133).fill(null);
+  for(const [a,b] of [[11,5],[12,6],[23,11],[24,12],[15,9]])body[b]={...image[a],score:.8};
+  body[99]={x:.38,y:.27,score:.8};body[103]={x:.39,y:.26,score:.8};
+  body[107]={x:.8,y:.4,score:.22};
+  const ends=WholeBodyPose.contactPoints(image,body,720/1280);
+  assert.deepEqual(Object.keys(ends),['leftHand']);
+  close(ends.leftHand.x,.385);
+  const smoothed=Model.smooth([{t:0,image,world:image,contactPoints:ends}])[0];
+  close(smoothed.image.leftHand.x,.385);
+  close(smoothed.world.leftHand.x,.472);
+  assert.equal(WholeBodyPose.contactPoints(image,body.map(p=>p && {...p,x:p.x+.32}),720/1280),null);
+  body[15]={...image[27],score:.8};body[17]={x:.52,y:.53,score:.7};
+  assert.equal(WholeBodyPose.contactPoints(image,body,720/1280).leftFoot,undefined);
+  image[31]={...image[31],confidence:.3};
+  close(WholeBodyPose.contactPoints(image,body,720/1280).leftFoot.x,.52);
+});
 
 test('four board corners define a reversible projective calibration',()=>{
   const calibration=Calibration.calibrate(projectCorners,1.33);
@@ -254,6 +330,7 @@ test('review files restore trusted inputs, including legacy full-clip exports',(
   const holds=new Map([['304',{}]]);
   const input={
     schemaVersion:1, board:Saved.board, video, climber:{heightCm:183}, range:{start:4,end:8},
+    sampling:{targetFps:12,tracker:'Cruxes landmark cache',execution:'import'},
     frames:[{t:4.04,image:points,world:null},{t:4.13,image:null,world:null}],
     calibration:{corners:square}, edits:[{limb:'leftHand',id:'304',start:4,end:5}],
     reconstruction:[{forces:{confidence:1}}], poseCoverage:1,reviewTime:5.5,
@@ -266,6 +343,7 @@ test('review files restore trusted inputs, including legacy full-clip exports',(
   assert.equal(result.resumeTime,5.5);
   assert.equal(result.session.reconstruction,undefined);
   assert.equal(result.session.poseCoverage,.5);
+  assert.equal(result.session.sampling.tracker,'Cruxes landmark cache');
   assert.throws(()=>Saved.restore(input,{...video,fingerprint:'clip-b'},holds),/different video/);
   assert.throws(()=>Saved.restore({...input,range:{start:5,end:8}},video,holds),/timestamps/);
   assert.throws(()=>Saved.restore({...input,frames:input.frames.toReversed()},video,holds),/timestamps/);

@@ -3,8 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#1b1c17" />
-    <title>ClimbGen — TB2 problem generator</title>
+    <meta name="theme-color" content="#101316" />
+    <title>ClimbGen · Tension Board 2 Mirror</title>
     <script>
       if (location.pathname.endsWith('/index.shell.html')) location.replace('./index.html' + location.search + location.hash);
     </script>
@@ -17,41 +17,60 @@
     <div class="app-shell">
       <header class="topbar">
         <a class="brand" id="brand-home" href="#" aria-label="ClimbGen home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Climb<span>Gen</span></span></a>
-        <div class="board-tag" id="context-tag" hidden></div>
+        <nav class="main-nav" aria-label="Main">
+          <button type="button" data-view="home">Home</button>
+          <button type="button" data-view="tb2">Generator</button>
+          <button type="button" data-view="analysis">Video review</button>
+        </nav>
+        <div class="board-tag"><i class="tag-dot"></i> TB2 Mirror <b>/</b> 40°</div>
       </header>
 
       <main class="page">
         <section id="home-screen" class="home-screen" aria-labelledby="home-title">
           <div class="home-intro">
-            <p class="wall-spec">Tension Board 2 <span>Mirror · 40°</span></p>
-            <h1 id="home-title">Find your<br /><em>next problem.</em></h1>
+            <p class="wall-spec">Tension Board 2 <span>12 × 12 Mirror</span></p>
+            <h1 id="home-title">Find your<br /><em>next climb.</em></h1>
             <div class="home-options">
-              <button id="home-tb2" class="home-choice" type="button"><strong>Set a climb</strong><small>Pick a grade and style, then watch the beta.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
-              <button id="home-analysis" class="home-choice analysis-entry" type="button"><strong>Review your beta</strong><small>Analyze contacts and movement from a climbing video.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+              <button id="home-tb2" class="home-choice" type="button"><strong>Set a climb</strong><small>Choose a style and grade. Replay each move in 3D.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
+              <button id="home-analysis" class="home-choice analysis-entry" type="button"><strong>Analyze a video</strong><small>Check your footwork, hand placements and estimated loads.</small><span class="home-choice-arrow" aria-hidden="true">↗</span></button>
             </div>
+            <button id="resume-climb" type="button" hidden></button>
           </div>
-          <div id="home-wall-preview" class="home-wall-preview" aria-hidden="true"></div>
+          <figure class="home-example">
+            <div id="home-wall-preview" class="home-wall-preview" aria-hidden="true">
+              <div class="sample-board" id="sample-board"></div>
+            </div>
+            <figcaption>
+              <div><strong id="example-grade" aria-live="polite"></strong><span id="example-caption"></span></div>
+              <button id="previous-example" aria-label="Previous community climb" type="button">←</button>
+              <button id="next-example" aria-label="Next community climb" type="button">→</button>
+            </figcaption>
+          </figure>
         </section>
 
         <section id="tb2-view" class="app-view" hidden>
           <nav class="tb2-nav" aria-label="TB2 navigation">
-            <button id="tb2-home" class="back-home" type="button">← All tools</button>
-            <button id="tb2-new" class="view-button" type="button" hidden>New climb</button>
+            <select id="recent-climbs" class="view-button" aria-label="Open a recent climb on this device" hidden></select>
+            <button id="tb2-new" class="view-button" type="button" hidden>＋ New climb</button>
           </nav>
           <div id="tb2-setup" class="tb2-setup">
             <form id="tb2-settings" class="tb2-step" aria-labelledby="tb2-settings-title">
+              <div class="step-intro"><span>1 / 2</span> Problem settings</div>
               <h1 id="tb2-settings-title">Set a climb</h1>
-              <div class="tb2-settings-fields">
+              <div class="tb2-settings-fields" hidden>
                 <label>Style <select id="style-select" aria-describedby="style-description"></select></label>
                 <label>Grade <select id="grade-select"><option value="any">Any</option><option>V0</option><option>V1</option><option>V2</option><option>V3</option><option>V4</option><option selected>V5</option><option>V6</option><option>V7</option><option>V8</option><option>V9</option><option>V10</option><option>V11</option></select></label>
               </div>
-              <p id="style-description" class="tb2-step-copy"></p>
+              <fieldset class="option-field"><legend>Movement style</legend><div id="style-options" class="option-grid"></div></fieldset>
+              <p id="style-description" aria-live="polite" class="tb2-step-copy"></p>
+              <fieldset class="option-field"><legend>Grade</legend><div id="grade-options" class="option-grid"></div></fieldset>
               <button id="tb2-continue" class="generate-button" type="submit" disabled>Continue</button>
             </form>
             <form id="tb2-name" class="tb2-step" aria-labelledby="tb2-name-title" hidden>
               <button id="tb2-back" class="view-button" type="button">← Style and grade</button>
+              <div class="step-intro"><span>2 / 2</span> <span id="tb2-selection"></span></div>
               <h1 id="tb2-name-title">Name your climb</h1>
-              <p id="tb2-selection" class="tb2-step-copy"></p>
+              <p class="tb2-step-copy">Use the same name, style and grade to repeat a climb. Leave the name blank for a fresh problem.</p>
               <label><span>Climb name <small>Optional</small></span><input id="climb-name" type="text" maxlength="32" placeholder="e.g. Moonshot" autocomplete="off" /></label>
               <button id="generate-button" class="generate-button" type="submit">Generate climb</button>
             </form>
@@ -63,7 +82,7 @@
             <div class="card-heading">
               <h2>12 × 12 Mirror</h2>
               <span id="board-status" class="board-status" role="status">Ready</span>
-              <button id="board-3d-toggle" class="view-button" type="button" aria-pressed="false" aria-controls="board-3d-canvas" disabled>3D view</button>
+              <button id="board-3d-toggle" class="view-button" type="button" aria-pressed="false" aria-controls="board-3d-canvas" disabled>View in 3D</button>
             </div>
             <div class="board-area">
               <svg id="board-svg" viewBox="0 0 600 620" role="img" aria-label="Authentic TB2 Mirror hold layout with generated route highlighted"></svg>
@@ -74,19 +93,36 @@
               </div>
               <div class="board-angle">40° <i>FIXED ANGLE</i></div>
             </div>
+            <div class="playback-controls transport" role="group" aria-label="Replay timeline">
+              <button id="playback-toggle" type="button">Pause</button>
+              <button id="playback-replay" type="button">Restart</button>
+              <label class="playback-position"><input aria-label="Replay position" id="playback-position" type="range" min="0" max="1000" value="0" /></label>
+              <span id="move-counter"></span>
+            </div>
+            <div class="playback-controls replay-options" role="group" aria-label="Replay settings">
+              <label>Speed <select id="playback-speed"><option value="0.25">0.25×</option><option value="0.7">0.7×</option><option value="1" selected>1×</option><option value="1.4">1.4×</option></select></label>
+              <label class="playback-movement">Style <select id="playback-movement">
+                <option value="dynamic">Dynamic</option><option value="static">Static</option>
+              </select></label>
+            </div>
             <div id="board-3d-tools" class="board-3d-tools" hidden>
               <div class="board-3d-controls" role="group" aria-label="3D camera controls">
-                <button class="view-button" type="button" data-camera="front">Front</button>
-                <button class="view-button" type="button" data-camera="side">Side</button>
-                <button class="view-button" type="button" data-camera="reset">Reset</button>
-                <button class="view-button" id="focus-climber" type="button" data-camera="climber" disabled>Climber</button>
-                <button class="view-button" id="focus-hand" type="button" data-camera="hand" disabled>Grip</button>
-                <button class="view-button" id="focus-foot" type="button" data-camera="foot" disabled>Toe</button>
-                <button class="view-button" type="button" data-camera="closer" aria-label="Zoom in">+</button>
-                <button class="view-button" type="button" data-camera="farther" aria-label="Zoom out">−</button>
-                <label class="board-3d-force-toggle"><input id="board-3d-forces" type="checkbox" /> Show hold loads</label>
+                <button class="view-button" type="button" data-camera="reset">Reset view</button>
+                <button class="view-button replay-only" id="focus-climber" type="button" data-camera="climber" disabled>Follow</button>
+                <label class="board-3d-force-toggle replay-only"><input id="board-3d-forces" type="checkbox" /> Hold loads</label>
               </div>
-              <p id="board-3d-help">Drag to orbit · Shift + drag to pan · Scroll or pinch to zoom</p>
+              <details id="camera-options">
+                <summary>Camera controls</summary>
+                <div class="board-3d-controls">
+                  <button class="view-button" type="button" data-camera="front">Front</button>
+                  <button class="view-button" type="button" data-camera="side">Side</button>
+                  <button class="view-button replay-only" id="focus-hand" type="button" data-camera="hand" disabled>Grip</button>
+                  <button class="view-button replay-only" id="focus-foot" type="button" data-camera="foot" disabled>Toe</button>
+                  <button class="view-button" type="button" data-camera="closer" aria-label="Zoom in">+</button>
+                  <button class="view-button" type="button" data-camera="farther" aria-label="Zoom out">−</button>
+                </div>
+                <p id="board-3d-help">Drag to orbit · Shift + drag to pan · Scroll or pinch to zoom</p>
+              </details>
               <section id="board-3d-force-panel" class="hold-loads" aria-labelledby="hold-load-title" hidden>
                 <header><h3 id="hold-load-title">Hold loads</h3><span>% of body weight</span></header>
                 <p id="hold-load-status">Reveal beta to see load estimates.</p>
@@ -96,6 +132,7 @@
               </section>
             </div>
             <p id="board-3d-error" class="board-3d-error" role="status" hidden></p>
+            <div class="board-caption"><span><i class="legend-hold start"></i> Start</span><span><i class="legend-hold hand"></i> Hand</span><span><i class="legend-hold foot"></i> Foot</span><span><i class="legend-hold finish"></i> Finish</span></div>
             <details class="hold-inspector">
               <summary>Inspect a Mirror hold</summary>
               <p>Screenshot directions are estimates. <a href="./docs/hold-references/tb2_interactive_hold_force_editor.html" target="_blank" rel="noopener">Open direction editor</a>, then import reviewed JSON to refine beta poses.</p>
@@ -108,7 +145,6 @@
               <button id="hold-vectors-forget" type="button">Forget force vectors</button>
               <p id="hold-profile-status" role="status"></p>
             </details>
-            <div class="board-caption"><span><i class="legend-hold start"></i> Start</span><span><i class="legend-hold hand"></i> Hand</span><span><i class="legend-hold foot"></i> Foot</span><span><i class="legend-hold finish"></i> Finish</span></div>
           </div>
 
           <aside class="result-card">
@@ -120,16 +156,9 @@
             <div id="beta-details" hidden>
             <div class="sequence-heading"><p class="eyebrow">Suggested beta</p><span id="beta-status" role="status"></span></div>
             <div id="playback-controls" class="playback-controls" hidden>
-              <button id="playback-toggle" type="button">Pause</button>
-              <button id="playback-replay" type="button">Replay</button>
               <button id="watch-catch" type="button" disabled>Watch catch · ¼×</button>
               <button id="playback-alternative" type="button" disabled>Alternative beta</button>
-              <label>Speed <select id="playback-speed"><option value="0.25">0.25×</option><option value="0.7">0.7×</option><option value="1" selected>1×</option><option value="1.4">1.4×</option></select></label>
-              <label class="playback-movement">Replay style <select id="playback-movement">
-                <option value="dynamic">Dynamic</option><option value="static">Static</option>
-              </select></label>
               <p id="playback-style-note" class="playback-style-note" aria-live="polite" hidden></p>
-              <label class="playback-position">Position <input id="playback-position" type="range" min="0" max="1000" value="0" /></label>
             </div>
             <ol id="sequence-list" class="sequence-list"></ol>
             <details id="planner-debug" class="planner-debug" hidden><summary>Planner diagnostics</summary><pre id="planner-diagnostics"></pre></details>
@@ -139,30 +168,33 @@
         </section>
         </section>
         <section id="analysis-view" class="app-view" hidden aria-labelledby="analysis-title">
-          <button id="analysis-home" class="back-home" type="button">← All tools</button>
-          <h1 id="analysis-title">TB2 Climb Analysis</h1>
+          <div class="review-top"><h1 id="analysis-title">Video review</h1>
           <ol id="analysis-workflow" class="analysis-workflow" aria-label="Analysis progress">
-            <li data-phase="video" aria-current="step">Choose video</li>
-            <li data-phase="align">Align board</li>
-            <li data-phase="track">Analyze clip</li>
-            <li data-phase="review">Review results</li>
+            <li data-phase="video" aria-current="step">Video</li>
+            <li data-phase="align">Align</li>
+            <li data-phase="track">Analyze</li>
+            <li data-phase="review">Review</li>
           </ol>
+          </div>
           <section id="analysis-upload-screen" class="analysis-card analysis-screen-card" aria-labelledby="analysis-upload-heading">
-            <h2 id="analysis-upload-heading" tabindex="-1">Upload a climbing video</h2>
-            <p>Use a fixed camera with the full 40° TB2 Mirror and climber visible. Your video stays in this browser.</p>
+            <h2 id="analysis-upload-heading" tabindex="-1">Review your climb</h2>
+            <p>Use a steady shot of the full 40° TB2 Mirror. Keep your hands and feet in frame.</p>
             <div class="analysis-controls">
-              <label>Climbing video <input id="analysis-file" type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" /></label>
+              <label class="video-drop" id="video-drop"><svg aria-hidden="true" width="44" height="44" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="6" width="38" height="36" rx="9"/><path d="M24 33V15m-7 7 7-7 7 7M12 13h1m-1 22h1m22-22h1m-1 22h1"/></svg><strong>Choose a video</strong><span>or drop an MP4, MOV or WebM here</span><input id="analysis-file" type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" /></label>
               <button id="analysis-resume" class="view-button" type="button" hidden>Return to current clip</button>
             </div>
           </section>
+          <p class="review-privacy">Your video stays on this device. The first analysis needs internet access to load the tracker.</p>
           <div id="analysis-upload-feedback" class="analysis-feedback"></div>
           <div class="analysis-actions analysis-screen-nav" id="analysis-screen-nav" hidden>
             <button id="analysis-prev-screen" class="view-button" type="button">← Video</button>
+            <button id="analysis-return" class="view-button" type="button" hidden>Back to results</button>
             <span id="analysis-clip-name" class="analysis-board-label"></span>
           </div>
           <div id="analysis-workspace" hidden>
             <section id="analysis-align-screen" class="analysis-card analysis-screen-card" aria-labelledby="analysis-align-heading" hidden>
               <h2 id="analysis-align-heading" tabindex="-1">Align the board</h2>
+              <div class="corner-progress" id="analysis-corner-progress" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
               <p id="analysis-calibration-status" class="analysis-hint" role="status" tabindex="-1"></p>
               <div class="analysis-actions analysis-align-actions">
                 <button id="analysis-calibrate" class="view-button" type="button">Mark board corners</button>
@@ -172,10 +204,14 @@
                 <button id="analysis-corner-reset" class="view-button" type="button" hidden>Clear alignment</button>
                 <button id="analysis-skip-align" class="view-button" type="button">Continue without alignment</button>
               </div>
+              <div id="analysis-align-feedback" class="analysis-feedback"></div>
+              <details class="analysis-overlays"><summary>Keyboard and alignment help</summary>
+                <p class="analysis-hint">Mark the four outer corners of the climbing surface, excluding the kicker. The dots should line up with the holds. Use arrow keys to position the cursor and Enter to mark. Hold Shift for larger steps. Select 1–4 to adjust a point.</p>
+              </details>
               <label id="analysis-restore" class="analysis-restore" hidden>Load saved review <input id="analysis-import" type="file" accept=".json,application/json" disabled /></label>
             </section>
             <section id="analysis-track-screen" class="analysis-card analysis-screen-card" aria-labelledby="analysis-track-heading" hidden>
-              <h2 id="analysis-track-heading" tabindex="-1">Analyze the clip</h2>
+              <h2 id="analysis-track-heading" tabindex="-1">Ready to analyze</h2>
               <p class="analysis-hint" id="analysis-track-summary"></p>
               <form id="analysis-form" class="analysis-controls">
                 <label>Height (cm) <input id="analysis-height" type="number" min="100" max="240" value="175" required /></label>
@@ -183,45 +219,52 @@
                 <button id="analysis-run" class="generate-button" type="submit" disabled>Analyze climb</button>
                 <button id="analysis-cancel" class="view-button" type="button" hidden>Cancel analysis</button>
               </form>
-              <p class="analysis-hint" id="analysis-weight-help">Confirm your height for the 3D fit. Add weight to see forces in newtons as well as a percentage of body weight (BW).</p>
+              <p class="analysis-hint" id="analysis-weight-help">Height scales the body model. Add weight to see newtons alongside percent of body weight.</p>
               <button id="analysis-preview-toggle" class="view-button" type="button" aria-expanded="false" aria-controls="analysis-media-grid analysis-time-card">Preview or trim clip</button>
+              <details id="analysis-advanced" class="analysis-overlays"><summary>Tracking options</summary>
+              <label id="analysis-refine-option" class="analysis-restore" hidden><input id="analysis-refine-contacts" type="checkbox" /> Refine hands and feet with RTMPose (slower)</label>
+              <details class="analysis-overlays"><summary>Use existing Cruxes tracking</summary>
+                <label class="analysis-restore">Landmarks JSON <input id="analysis-cruxes" type="file" accept=".json,application/json" /></label>
+                <button id="analysis-clear-cruxes" class="view-button" type="button" hidden>Use browser tracking</button>
+                <p class="analysis-hint">Choose the original video’s Cruxes <code>_landmarks.json</code> export, then analyze. Force estimates also need world landmarks in the export.</p>
+              </details>
+              </details>
               <div id="analysis-run-feedback" class="analysis-feedback">
                 <progress id="analysis-progress" max="1" value="0" aria-label="Pose tracking progress" hidden></progress>
                 <p id="analysis-status" role="status"></p>
               </div>
             </section>
             <section id="analysis-review-screen" class="analysis-card analysis-screen-card" aria-labelledby="analysis-review-heading" hidden>
-              <h2 id="analysis-review-heading" tabindex="-1">Analysis results</h2>
+              <h2 id="analysis-review-heading" tabindex="-1">Your review</h2>
               <div id="analysis-review-feedback" class="analysis-feedback"></div>
+              <p id="analysis-tracking-coverage" class="analysis-hint"></p>
               <div class="analysis-actions">
+                <button id="analysis-export" class="view-button" type="button" disabled>Save review</button>
                 <button id="analysis-correct-alignment" class="view-button" type="button">Adjust board corners</button>
+                <button id="analysis-tracking-gap" class="view-button" type="button" hidden>Review tracking gap</button>
               </div>
             </section>
             <div class="analysis-grid" id="analysis-media-grid">
               <section class="analysis-card analysis-video-card">
-                <h2>Video</h2>
+                <div class="review-player-header"><h2>Video</h2><button id="analysis-fullscreen" class="view-button" type="button">Fullscreen</button></div>
                 <div id="analysis-stage" class="analysis-stage">
                   <video id="analysis-video" preload="auto" playsinline aria-label="Uploaded climbing video"></video>
                   <canvas id="analysis-overlay" aria-label="Video pose and hold overlay" aria-describedby="analysis-calibration-status"></canvas>
                 </div>
-                <div class="analysis-actions">
-                  <button id="analysis-fullscreen" class="view-button" type="button">Fullscreen</button>
-                </div>
+
               </section>
-              <section class="analysis-card analysis-spatial-card" id="analysis-spatial" hidden>
-                <h2>Board and estimated body</h2>
-                <canvas id="analysis-board" tabindex="0" aria-label="3D board and estimated climber"></canvas>
-                <canvas id="analysis-board-flat" aria-label="Board plane and active contacts" hidden></canvas>
-                <div class="analysis-actions" id="analysis-camera">
-                  <button class="view-button" type="button" data-camera="front">Front</button>
-                  <button class="view-button" type="button" data-camera="side">Side</button>
-                  <button class="view-button" type="button" data-camera="reset">Reset</button>
-                  <button id="analysis-flat-toggle" class="view-button" type="button" aria-pressed="false">2D board</button>
-                </div>
-                <p id="analysis-fit" class="analysis-hint">Mark board corners and analyze a climb to fit the climber.</p>
-              </section>
-            </div>
+
             <section class="analysis-card analysis-time-card" id="analysis-time-card">
+              <div id="analysis-phases" hidden>
+                <strong id="analysis-phase-title" aria-live="polite"></strong>
+                <div class="analysis-actions review-phases" role="group" aria-label="Review a move">
+                  <button class="view-button" id="analysis-previous-moment" type="button" aria-label="Previous moment">‹</button>
+                  <button class="view-button" id="analysis-setup-frame" type="button">Setup</button>
+                  <button class="view-button" id="analysis-arrival-frame" type="button">Landing</button>
+                  <button id="analysis-move-loop" class="view-button" type="button" aria-pressed="false">Loop move</button>
+                  <button class="view-button" id="analysis-next-moment" type="button" aria-label="Next moment">›</button>
+                </div>
+              </div>
               <div class="analysis-actions">
                 <button id="analysis-play" class="view-button" type="button">Play</button>
                 <button id="analysis-prev" class="view-button" type="button" aria-label="Previous frame">‹ Frame</button>
@@ -240,25 +283,47 @@
               </div>
               <div id="analysis-markers" class="analysis-markers" aria-label="Contact and coaching timeline"></div>
               <canvas id="analysis-force-trace" width="900" height="55" aria-label="Estimated force from 0 to 1.8 body weights, by contact and time" title="Estimated BW over time. Cyan and blue are hands. Pink and purple are feet. Gaps are unavailable estimates." hidden></canvas>
-              <details id="analysis-overlay-settings" class="analysis-overlays" hidden><summary>Overlay settings</summary>
+              <details id="analysis-overlay-settings" class="analysis-overlays" hidden><summary>Video overlays</summary>
               <div class="analysis-actions">
                 <label><input id="analysis-show-pose" type="checkbox" checked /> Skeleton</label>
-                <label><input id="analysis-show-com" type="checkbox" checked /> COM</label>
-                <label><input id="analysis-show-trail" type="checkbox" checked /> Trajectory</label>
+                <label><input id="analysis-show-com" type="checkbox" checked /> Center of mass</label>
+                <label><input id="analysis-show-trail" type="checkbox" /> Trajectory</label>
+                <label>Track <select id="analysis-track-point"><option value="center">Center of mass</option><option value="pelvis">Hips</option><option value="torso">Torso</option><option value="head">Head</option><option value="leftHand">Left hand</option><option value="rightHand">Right hand</option><option value="leftFoot">Left foot</option><option value="rightFoot">Right foot</option></select></label>
                 <label><input id="analysis-show-motion" type="checkbox" /> Motion arrows</label>
-                <label><input id="analysis-show-holds" type="checkbox" /> Hold IDs</label>
-                <label><input id="analysis-show-forces" type="checkbox" checked /> Force arrows</label>
+                <label><input id="analysis-show-holds" type="checkbox" /> Hold map</label>
+                <label><input id="analysis-show-forces" type="checkbox" /> Force arrows</label>
                 <label>Arrows show <select id="analysis-force-side"><option value="climber">Forces on climber</option><option value="hold">Forces on holds</option></select></label>
               </div>
+              <output id="analysis-track-reading" class="analysis-hint"></output>
               </details>
             </section>
+            </div>
+            <aside id="analysis-insights" aria-label="Review tools" hidden>
+              <div id="analysis-sections" role="group" aria-label="Review sections">
+                <button type="button" data-panel="move-review" aria-controls="analysis-move-review" aria-pressed="true">Moves</button>
+                <button type="button" data-panel="demands" aria-controls="analysis-demands" aria-pressed="false">Loads</button>
+                <button type="button" data-panel="spatial" aria-controls="analysis-spatial" aria-pressed="false">Board</button>
+                <button type="button" data-panel="review-tools-grid" aria-controls="analysis-review-tools-grid" aria-pressed="false">Details</button>
+              </div>
+              <section class="analysis-card analysis-spatial-card" id="analysis-spatial" hidden>
+                <h2>Board and estimated body</h2>
+                <canvas id="analysis-board" tabindex="0" aria-label="3D board and estimated climber"></canvas>
+                <canvas id="analysis-board-flat" aria-label="Board plane and active contacts" hidden></canvas>
+                <div class="analysis-actions" id="analysis-camera">
+                  <button class="view-button" type="button" data-camera="front">Front</button>
+                  <button class="view-button" type="button" data-camera="side">Side</button>
+                  <button class="view-button" type="button" data-camera="reset">Reset</button>
+                  <button id="analysis-flat-toggle" class="view-button" type="button" aria-pressed="false">2D board</button>
+                </div>
+                <p id="analysis-fit" class="analysis-hint">Mark board corners and analyze a climb to fit the climber.</p>
+              </section>
             <section class="analysis-card analysis-demands" id="analysis-demands" aria-labelledby="analysis-demand-heading" hidden>
               <div class="analysis-demand-heading">
-                <h2 id="analysis-demand-heading" tabindex="-1">Hold loads and strength demand</h2>
+                <h2 id="analysis-demand-heading" tabindex="-1">Estimated hold loads</h2>
                 <p id="analysis-demand-coverage" class="analysis-hint"></p>
               </div>
               <div id="analysis-strength" class="analysis-strength" hidden>
-                <div><h3>Hardest observed steady hand load</h3><strong id="analysis-strength-load"></strong><p id="analysis-strength-context"></p></div>
+                <div><h3>Highest modeled steady hand load</h3><strong id="analysis-strength-load"></strong><p id="analysis-strength-context"></p></div>
                 <button type="button" class="view-button" id="analysis-strength-seek">Review this hold</button>
               </div>
               <p id="analysis-demand-empty" class="analysis-hint" hidden></p>
@@ -270,7 +335,7 @@
             </section>
             <section class="analysis-card analysis-review" id="analysis-move-review" aria-labelledby="analysis-move-heading" hidden>
               <header class="analysis-review-header">
-                <h2 id="analysis-move-heading" tabindex="-1">Move review</h2>
+                <h2 id="analysis-move-heading" tabindex="-1">Key moments</h2>
                 <p id="analysis-move-state" class="analysis-hint" role="status">Analyze a clip to review individual moves.</p>
                 <button id="analysis-move-uncertain" class="view-button" type="button" hidden>Review uncertain contacts</button>
               </header>
@@ -284,7 +349,6 @@
                   <p id="analysis-move-tip" class="analysis-hint"></p>
                   <p id="analysis-move-load" class="analysis-move-load" hidden></p>
                   <div class="analysis-actions">
-                    <button id="analysis-move-loop" class="view-button" type="button" aria-pressed="false">Loop move</button>
                     <button id="analysis-move-edit" class="view-button" type="button">Edit landing</button>
                     <button id="analysis-move-confirm" class="view-button" type="button">Confirm hold</button>
                     <button id="analysis-move-compare" class="view-button" type="button">Try another foot setup</button>
@@ -297,6 +361,7 @@
             <div class="analysis-grid" id="analysis-review-tools-grid" hidden>
               <details class="analysis-card analysis-inspector" id="analysis-frame-details">
                 <summary>Frame details and contact corrections</summary>
+                <p id="analysis-edit-feedback" role="status"></p>
                 <p id="analysis-movement">No pose analysis yet.</p>
                 <p id="analysis-angles" class="analysis-hint"></p>
                 <p id="analysis-balance" class="analysis-hint">Forces appear only when a static estimate is supported.</p>
@@ -318,7 +383,7 @@
                   <button id="analysis-undo-contact" class="view-button" type="button" disabled>Undo last correction</button>
                   <p class="analysis-hint">Select a contact in the timeline or click a projected hold to fill in its ID.</p>
                 </details>
-                <button id="analysis-export" class="view-button" type="button" disabled>Download analysis JSON</button>
+
               </details>
               <details class="analysis-card analysis-inspector">
                 <summary>All technique notes and whole-climb beta</summary>
@@ -329,6 +394,7 @@
                 <p id="analysis-beta-result" class="analysis-hint" role="status"></p>
               </details>
             </div>
+            </aside>
           </div>
         </section>
       </main>

@@ -157,15 +157,17 @@
     overlay.replaceChildren();
     if (figure && !$('planner-debug').hidden && $('planner-debug').open) drawPlannerOverlay(figure);
   }
+  let prefer3D = true;
   function setBoardView(spatial) {
     const canvas = $('board-3d-canvas'), toggle = $('board-3d-toggle'), error = $('board-3d-error');
     if (spatial && !spatialView) {
       try {
         spatialView = ClimbGenBoard3D.create(canvas, holdMap, holdGeometry);
       } catch (problem) {
-        console.error(problem);
+        console.warn('Using the 2D board', problem);
         error.textContent = '3D is unavailable in this browser. You can view the problem on the 2D board.';
         error.hidden = false;
+        drawBoard(currentProblem, -1, currentPose);
         return;
       }
     }
@@ -176,11 +178,12 @@
     canvas.parentElement.classList.toggle('is-3d', spatial);
     $('board-3d-tools').hidden = !spatial;
     toggle.setAttribute('aria-pressed', String(spatial));
-    toggle.textContent = spatial ? 'Back to 2D' : '3D view';
+    toggle.textContent = spatial ? 'View in 2D' : 'View in 3D';
     const activeStep = currentPose && betaClock.elapsed < betaTimeline?.duration ? betaPlaybackIndex : -1;
     drawBoard(currentProblem, activeStep, currentPose);
   }
   function updateContactView() {
+    $('focus-climber').setAttribute('aria-pressed', String(Boolean(spatialView?.following)));
     const limb = spatialView?.focusedLimb;
     $('contact-view').hidden = !limb;
     $('focus-hand').setAttribute('aria-pressed', String(Boolean(limb?.endsWith('Hand'))));
@@ -205,7 +208,12 @@
   $('board-3d-canvas').addEventListener('keydown', event => {
     if (event.key === 'Home' || event.key === 'Escape') leaveContact();
   });
-  $('board-3d-toggle').addEventListener('click', () => setBoardView($('board-3d-canvas').hidden));
+  $('board-3d-canvas').addEventListener('pointerup', updateContactView);
+  $('board-3d-canvas').addEventListener('keydown', () => queueMicrotask(updateContactView));
+  $('board-3d-toggle').addEventListener('click', () => {
+    prefer3D = $('board-3d-canvas').hidden;
+    setBoardView(prefer3D);
+  });
   $('board-3d-forces').addEventListener('change', () => {
     lastLoadReportAt=-Infinity;
     const activeStep = currentPose && betaClock.elapsed < betaTimeline?.duration ? betaPlaybackIndex : -1;
@@ -214,7 +222,10 @@
   $('board-3d-tools').addEventListener('click', event => {
     const action = event.target.closest('[data-camera]')?.dataset.camera;
     if (action === 'reset' || action === 'climber') leaveContact();
-    if (action === 'climber' && currentPose) spatialView.focus(currentPose.points.neck, 115, currentPose.depth?.neck);
+    if (action === 'climber' && currentPose) {
+      if (spatialView.following) spatialView.preset('reset');
+      else spatialView.follow(currentPose);
+    }
     else if((action==='hand' || action==='foot') && currentPose) {
       if(!betaPaused)$('playback-toggle').click();
       const {movingLimb,airborne}=currentPose.motion || {};
@@ -282,15 +293,16 @@
       const hip = p[side + 'Hip'], knee = p[side + 'Knee'];
       const foot = frame.feet[side], arm = frame.hands[side];
       const shoulder = p[side + 'Shoulder'], elbow = p[side + 'Elbow'];
-      limb(side + 'thigh', 'pants', hip, knee, 3.3, 4.0, 2.0);
-      limb(side + 'shin', 'pants', knee, foot.ankle, 2.05, 3.05, 1.08);
+      const angle = frame.diagnostics?.jointAnglesDeg?.[side + 'Elbow'] ?? 160;
+      const flexion = Math.max(0, Math.min(1, (160 - angle) / 95));
+      limb(side + 'thigh', 'pants', hip, knee, 3.45, 4.35, 2.0);
+      limb(side + 'shin', 'pants', knee, foot.ankle, 2.05, 3.35, 1.08);
       const shoeUpper = blend(foot.ankle, knee, 0.07);
       paint(side + 'shoe', 'rubber', `M ${xy(foot.heel)} Q ${xy(shoeUpper)} ${xy(foot.ankle)} L ${xy(foot.toe)} Q ${foot.toe.x} ${(foot.toe.y - 0.6).toFixed(3)} ${xy(foot.heel)} Z`);
-      limb(side + 'upperArm', 'skin', shoulder, elbow, 2.1, 2.75, 1.48);
-      limb(side + 'forearm', 'skin', elbow, arm.wrist, 1.48, 2.65, 0.86);
+      limb(side + 'upperArm', 'skin', shoulder, elbow, 2.35, 2.65 + .85 * flexion, 1.48);
+      limb(side + 'forearm', 'skin', elbow, arm.wrist, 1.48, 2.8 + .3 * flexion, 0.86);
       limb(side + 'palm', 'skin', arm.wrist, arm.contact, 0.86, 1.24, 0.7);
       paint(side + 'fingers', 'fingers', arm.fingers.map(chain => 'M ' + chain.map(xy).join(' L ')).join(' '));
-      limb(side + 'sleeve', 'shirt', shoulder, blend(shoulder, elbow, 0.33), 2.4, 2.8, 2.2);
     }
     // Waist, ribcage and shoulder line deform independently with the hips and chest.
     const at = (across, up) => blend(blend(p.leftHip, p.rightHip, across), blend(p.leftShoulder, p.rightShoulder, across), up);
@@ -323,7 +335,7 @@
         assessMotion: plan => plan.steps.some(step => step.id == null)
           ? null : ClimbGenAnimation.create(plan, anchors, { probe: true }),
         onProgress: (attempt, total) => {
-          $('tb2-generation-status').textContent = `Forerunning climb ${attempt} of ${total}…`;
+          $('tb2-generation-status').textContent = `Checking movement on candidate ${attempt} of ${total}…`;
         },
         onRefine: () => { $('tb2-generation-status').textContent = 'Checking a foothold adjustment…'; },
         onCandidateError: error => console.warn('Skipped a failed TB2 candidate.', error),
@@ -338,11 +350,57 @@
       betaPlan: candidate.betaPlan,
     };
   }
+  // Preserve the exact placements, including unnamed problems, without
+  // persisting a solver state tied to the current model and grip profiles.
+  const historyKey = 'climbgen-mirror-recent-v1';
+  let recent = [];
+  function loadRecent() {
+    try {
+      const records = JSON.parse(localStorage.getItem(historyKey) || '[]');
+      if (Array.isArray(records)) recent = records.filter(r =>
+        typeof r?.name === 'string' && ClimbGenRouteGenerator.menuStyles.includes(r.style) &&
+        /^V\d{1,2}$/.test(r.source?.grade) && Array.isArray(r.holds) && r.holds.length &&
+        r.holds.every(h => holdMap.has(String(h?.id)) && [5,6,7,8].includes(h.role)) &&
+        [5,7].every(role => r.holds.some(h => h.role === role))
+      ).slice(0, 12);
+    } catch { /* Storage can be unavailable in private browsing. */ }
+    updateRecent();
+  }
+  function updateRecent() {
+    const select = $('recent-climbs');
+    select.hidden = !recent.length || generating && tb2Step !== 'result';
+    select.replaceChildren(new Option('Recent climbs', ''), ...recent.map((r, i) =>
+      new Option(r.source.grade + ' · ' + r.name + ' · ' + r.holds.length + ' holds', String(i))));
+    $('resume-climb').hidden = !recent.length || generating && tb2Step !== 'result';
+    if (recent.length) $('resume-climb').textContent = 'Resume ' + recent[0].name + ' · ' + recent[0].source.grade + ' →';
+  }
+  function rememberProblem({name, style, holds, styleMatched, movementFit, source}) {
+    const { grade, movementIntent, cruxHolds, model, templateKind } = source;
+    const record = { name, style, holds, styleMatched, movementFit, source: { grade, movementIntent, cruxHolds, model, templateKind } };
+    const key = JSON.stringify(holds);
+    recent = [record, ...recent.filter(r => JSON.stringify(r.holds) !== key)].slice(0, 12);
+    try { localStorage.setItem(historyKey, JSON.stringify(recent)); } catch { /* Session only. */ }
+    updateRecent();
+  }
+  function openRecent(index) {
+    const record = recent[index];
+    if (!record || generating) return;
+    if (index !== 0 || tb2Step !== 'result') {
+      cancelPoseSolve();
+      renderResult({ ...record });
+    }
+    setActiveView('tb2');
+  }
+  $('resume-climb').addEventListener('click', () => openRecent(0));
+  $('recent-climbs').addEventListener('change', event => {
+    const value = event.target.value;
+    event.target.value = '';
+    if (value !== '') openRecent(Number(value));
+  });
   function renderResult(problem) {
     cancelAnimationFrame(betaFrame);
     leaveContact();
     currentProblem = problem;
-    generatedCount++;
     $('route-title').textContent = problem.name;
     $('route-grade').textContent = `${problem.source.grade} target`;
     const style = ClimbGenRouteGenerator.styles[problem.style];
@@ -350,12 +408,14 @@
     $('route-copy').textContent = problem.style === 'any'
       ? (problem.movementFit >= .35 ? `Movement · ${intent}` : `Setting target · ${intent}`)
       : (problem.styleMatched ? style.label : `Closest fit for ${style.label.toLowerCase()}`);
+    $('route-copy').textContent += ' · ' + problem.holds.length + ' holds';
     $('beta-note').textContent = problem.style === 'dynamic'
       ? `${problem.holds.length} holds · Dynamic replay tests launch and foot cuts. Static checks controlled alternatives.`
       : 'Suggested beta for one modeled climber.';
     $('beta-details').hidden = true;
     $('beta-button').disabled = false;
     $('beta-button').textContent = 'Reveal beta';
+    $('tb2-result').removeAttribute('data-playing');
     $('playback-controls').hidden = true;
     $('planner-debug').hidden = true;
     betaResult = null;
@@ -367,11 +427,16 @@
     currentPose = null;
     betaPlaybackIndex = 0;
     $('board-status').textContent = 'Problem ready';
+    $('move-counter').textContent = '';
     $('tb2-result').dataset.generator = problem.source.model || problem.source.templateKind;
     $('board-status').classList.add('ready');
     $('sequence-list').replaceChildren();
     showTB2Step('result');
-    drawBoard(problem, -1);
+    $('camera-options').open = false;
+    if (spatialView && !$('board-3d-toggle').disabled) spatialView.preset('reset');
+    if (!$('board-3d-toggle').disabled) setBoardView(prefer3D);
+    else drawBoard(problem, -1);
+    rememberProblem(problem);
   }
   const posOf = (id) => holdMap.get(String(id));
   // Physics keyframes per plan (pose_physics.js). `?beta=legacy` keeps the
@@ -383,9 +448,10 @@
   function cancelPoseSolve() { poseSolve?.abort(); poseSolve = null; }
   function solveProgress(progress) {
     $('beta-status').textContent = progress.phase === 'rank'
-      ? `COMPARING BETAS ${progress.alternative}/${progress.of}`
-      : `SOLVING BODY POSES ${Math.min(99, Math.round(100 * progress.done / Math.max(1, progress.total)))}%`;
+      ? `Comparing sequences · ${progress.alternative}/${progress.of}`
+      : `Checking body positions · ${Math.min(99, Math.round(100 * progress.done / Math.max(1, progress.total)))}%`;
   }
+  const limbName = step => step.label.replace(/^L /,'Left ').replace(/^R /,'Right ');
   function betaRow(step, i, keyframes) {
     const dynamic = keyframes?.moves[i]?.catch.dynamic ? ' · unbalanced catch' : '';
     const row = document.createElement('li');
@@ -394,13 +460,18 @@
     const role = step.role === 7 ? 'finish' : step.limb.endsWith('Foot') ? 'foot' : 'hand';
     if (hold) row.dataset.holdId = step.id;
     button.type = 'button';
-    button.innerHTML = `<span class="step-number">${String(i + 1).padStart(2, '0')}</span><i class="step-dot ${role}" aria-hidden="true"></i><span class="step-hold">${hold?.label ?? 'flag'} <small>${hold ? `#${step.id}` : 'no hold'}</small></span><span class="step-limb">${step.label} · ${step.movementType}${dynamic}</span>`;
+    button.innerHTML = `<span class="step-number">${i + 1}</span><i class="step-dot ${role}" aria-hidden="true"></i><span class="step-hold">${limbName(step)}</span><span class="step-limb">${step.movementType}${dynamic}</span>`;
+    button.title = hold ? `Hold #${step.id} · ${hold.label}` : 'Free limb';
+    button.setAttribute('aria-label',`Move ${i+1}, ${limbName(step)}, ${step.movementType}${dynamic}, ${button.title}`);
     button.addEventListener('click', () => {
       const segment = betaTimeline?.segments[i];
       if (!segment) return;
       const last = segment.frameTimes.length - 1;
       const settled = Math.min(last - 1, Math.ceil(last * (segment.catch + (1 - segment.catch) * .7)));
       seekBeta(segment.start + segment.frameTimes[settled]);
+      if (matchMedia('(max-width:620px)').matches) {
+        document.querySelector('.board-area').scrollIntoView({ block:'start' });
+      }
       if (spatialView?.focusedLimb) {
         spatialView.focusContact(currentPose, step.limb);
         updateContactView();
@@ -429,12 +500,12 @@
   }
   function alternativeLabel() {
     if (betaAlternatives.length < 2) return 'One beta found';
-    const effort = betaRanking?.ranked?.[activeBetaIndex];
-    return `Beta ${activeBetaIndex + 1} / ${betaAlternatives.length}${effort ? ` · effort ${effort.catchEffort.toFixed(0)}` : ''} · next`;
+    return `Next beta · ${activeBetaIndex + 1}/${betaAlternatives.length}`;
   }
   function showBeta() {
     const keyframes = physicsKeyframes.get(betaResult);
     $('playback-alternative').disabled = betaAlternatives.length < 2;
+    $('playback-alternative').hidden = betaAlternatives.length < 2;
     $('playback-alternative').textContent = alternativeLabel();
     currentProblem.betaSteps = betaResult.steps;
     $('sequence-list').replaceChildren(...betaResult.steps.map((step, i) => betaRow(step, i, keyframes)));
@@ -473,12 +544,13 @@
   async function revealBeta() {
     if (!currentProblem) return;
     if (poseSolve) { cancelPoseSolve(); return; } // the button cancels a running pose solve
+    if (betaTimeline && betaResult?.ok) return playBeta(0);
     cancelAnimationFrame(betaFrame);
     const button = $('beta-button');
     button.disabled = true;
     button.textContent = 'Planning contacts…';
     $('beta-details').hidden = false;
-    $('beta-status').textContent = 'SEARCHING CONTACT STATES';
+    $('beta-status').textContent = 'Finding hand and foot placements…';
     const revision = holdProfileRevision, problem = currentProblem;
     const stale = () => revision !== holdProfileRevision || problem !== currentProblem;
     try {
@@ -502,13 +574,14 @@
       betaRanking = null;
       if (!legacyBeta) {
         const anchors = ClimbGenBoard3D.contactPlacements(holdMap, holdGeometry);
-        poseSolve = new AbortController();
+        const job = new AbortController();
+        poseSolve = job;
         button.disabled = false;
         button.textContent = 'Cancel pose solve';
-        $('beta-status').textContent = 'SOLVING BODY POSES';
+        $('beta-status').textContent = 'Checking body positions…';
         const startedAt = performance.now();
-        const solved = await ClimbGenPosePhysics.solveBestAsync(alternatives, anchors, { signal: poseSolve.signal, maxAlternatives: 6, onProgress: solveProgress });
-        poseSolve = null;
+        const solved = await ClimbGenPosePhysics.solveBestAsync(alternatives, anchors, { signal: job.signal, maxAlternatives: 6, onProgress: p => { if (!stale()) solveProgress(p); } });
+        if (poseSolve === job) poseSolve = null;
         if (stale()) return;
         if (!solved) {
           button.disabled = false;
@@ -540,8 +613,8 @@
         $('playback-toggle').textContent = 'Play';
       }
     } catch (error) {
-      poseSolve = null;
       if (stale()) return;
+      poseSolve = null;
       console.error('ClimbGen beta playback failed', error);
       button.disabled = false;
       button.textContent = 'Replay beta';
@@ -569,6 +642,14 @@
       else if (bounds.top < viewport.top) list.scrollTop -= Math.ceil(viewport.top - bounds.top);
     }
     betaPlaybackIndex = frame.stepIndex;
+    const counter = $('move-counter');
+    const progress = frame.done ? 'Finish' : (frame.stepIndex + 1) + ' / ' + betaResult.steps.length;
+    if (counter.textContent !== progress) {
+      counter.textContent = progress;
+      playbackPosition.setAttribute('aria-valuetext', frame.done ? 'Finish' : 'Move ' + progress);
+    }
+    const limb = frame.done ? 'Finish' : limbName(betaResult.steps[frame.stepIndex]);
+    if ($('board-status').textContent !== limb) $('board-status').textContent = limb;
     drawBoard(currentProblem, frame.done ? -1 : frame.stepIndex, frame.pose);
     if (!seeking) playbackPosition.value = Math.round(elapsed / (betaTimeline.duration || 1) * 1000);
     if (frame.done) {
@@ -580,8 +661,8 @@
       return;
     }
     const step = betaResult.steps[frame.stepIndex];
-    const action = frame.pose.motion?.technique ?? (step.movementType === 'hand match' ? 'Match' : step.label);
-    const message = `${frame.stepIndex + 1}/${betaResult.steps.length} · ${action} · ${frame.phase}`;
+    const action = frame.pose.motion?.technique ?? step.movementType;
+    const message = `${limbName(step)} · ${action}`;
     const status = $('beta-status');
     if (status.textContent !== message) status.textContent = message;
   }
@@ -599,6 +680,7 @@
         const job=new AbortController();
         poseSolve=job;betaPaused=true;betaTimeline=null;
         $('watch-catch').disabled=true;
+        $('tb2-result').removeAttribute('data-playing');
         $('beta-button').textContent='Cancel motion preparation';
         $('playback-toggle').disabled=true;$('playback-replay').disabled=true;
         playbackMovement.disabled=true;
@@ -627,6 +709,8 @@
         timelines.set(plan,replays);
       }
       betaTimeline = replays.get(style);
+      $('tb2-result').setAttribute('data-playing', '');
+      if (!resume) showBetaFrame(betaTimeline.segments[startIndex]?.start || 0);
       if (style==='dynamic') {
         const estimate=betaTimeline.segments.find(segment=>segment.dynoDemand)?.dynoDemand;
         const note=$('playback-style-note');
@@ -742,7 +826,8 @@
     $('tb2-new').hidden = step !== 'result';
     if (activeView !== 'tb2') return;
     if (step === 'result') $('route-title').focus({ preventScroll: true });
-    else $(step === 'name' ? 'climb-name' : 'style-select').focus();
+    else if (step === 'name') $('climb-name').focus();
+    else $('style-options').querySelector('input:checked')?.focus();
   }
   function makeProblem(event) {
     event.preventDefault();
@@ -751,6 +836,7 @@
     if (!routeGenerator) { showLoadError(); return; }
     cancelPoseSolve();
     generating = true;
+    updateRecent();
     button.disabled = true;
     $('tb2-back').disabled = true;
     $('climb-name').readOnly = true;
@@ -759,6 +845,7 @@
     window.setTimeout(async () => {
       try {
         renderResult(await sampleProblem());
+        generatedCount++;
         $('tb2-generation-status').textContent = '';
       } catch (error) {
         console.error('ClimbGen route generation failed', error);
@@ -766,6 +853,7 @@
           ? error.message : 'No suitable climb found. Try again or change the style or grade.';
       } finally {
         generating = false;
+        updateRecent();
         button.disabled = false;
         $('tb2-back').disabled = false;
         $('climb-name').readOnly = false;
@@ -852,11 +940,12 @@
       leaveContact();
       cancelPoseSolve();
       cancelAnimationFrame(betaFrame);
-      betaResult = null; betaAlternatives = []; currentPose = null;
+      betaResult = null; betaTimeline = null; betaAlternatives = []; currentPose = null;
       if (currentProblem) {
         currentProblem.betaPlan = null;
         currentProblem.betaSteps = null;
         $('beta-button').disabled = false;
+        $('tb2-result').removeAttribute('data-playing');
         $('beta-button').textContent = 'Replan beta with updated directions';
         $('beta-status').textContent = 'DIRECTIONS UPDATED · REPLAN BETA';
         $('beta-details').hidden = true;
@@ -955,18 +1044,29 @@
     $('home-screen').hidden = view !== 'home';
     $('tb2-view').hidden = view !== 'tb2';
     $('analysis-view').hidden = view !== 'analysis';
-    const context = $('context-tag');
-    context.hidden = view === 'home';
-    context.textContent = {tb2:'TENSION BOARD 2 · 40° MIRROR', analysis:'TB2 CLIMB ANALYSIS'}[view] || '';
-    if (view === 'tb2') showTB2Step(tb2Step);
+    for (const link of document.querySelectorAll('.main-nav button')) {
+      if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    if (view === 'tb2') {
+      showTB2Step(tb2Step);
+      if (tb2Step === 'result' && !$('board-3d-canvas').hidden) {
+        drawBoard(currentProblem, currentPose ? betaPlaybackIndex : -1, currentPose);
+      }
+    }
     if (view === 'analysis') analysisView?.open();
   }
 
+  document.querySelector('.main-nav').addEventListener('click', event => {
+    const view = event.target.closest('[data-view]')?.dataset.view;
+    if (view && view !== activeView) setActiveView(view);
+  });
   $('brand-home').addEventListener('click', (event) => { event.preventDefault(); setActiveView('home'); });
-  $('home-tb2').addEventListener('click', () => setActiveView('tb2'));
+  $('home-tb2').addEventListener('click', () => {
+    if (tb2Step === 'result') $('tb2-new').click();
+    setActiveView('tb2');
+  });
   $('home-analysis').addEventListener('click', () => setActiveView('analysis'));
-  $('analysis-home').addEventListener('click', () => setActiveView('home'));
-  $('tb2-home').addEventListener('click', () => setActiveView('home'));
   setActiveView('home');
   $('tb2-settings').addEventListener('submit', event => {
     event.preventDefault();
@@ -982,14 +1082,72 @@
     showTB2Step('settings');
   });
   $('tb2-new').addEventListener('click', () => {
+    if (spatialView) spatialView.preset('reset');
     cancelPoseSolve();
     cancelAnimationFrame(betaFrame);
     betaPaused = true;
     betaClock.pause();
     $('climb-name').value = '';
+    currentProblem = null;
+    betaResult = null;
+    betaTimeline = null;
     showTB2Step('settings');
   });
   $('tb2-name').addEventListener('submit', makeProblem);
+  function makeOptions(key) {
+    const select = $(key + '-select');
+    const group = $(key + '-options');
+    for (const option of select.options) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = key;
+      input.value = option.value;
+      input.checked = option.selected;
+      input.addEventListener('change', () => {
+        select.value = input.value;
+        select.dispatchEvent(new Event('change'));
+      });
+      const text = document.createElement('span');
+      text.textContent = option.textContent;
+      label.append(input, text);
+      group.append(label);
+    }
+    select.addEventListener('change', () => {
+      for (const input of group.querySelectorAll('input')) input.checked = input.value === select.value;
+    });
+  }
+
+  function showCommunityExamples() {
+    const grades = new Map();
+    for (const route of dataset.routes) {
+      if (route.quality < 2.4 || !route.holds?.length || grades.get(route.grade)?.ascents >= route.ascents) continue;
+      if (route.holds.every(h => roleName[h[1]] && holdMap.has(String(h[0])))) grades.set(route.grade, route);
+    }
+    const examples = [...grades.values()].sort((a, b) => a.grade.localeCompare(b.grade, 'en', { numeric: true }));
+    if (!examples.length) {
+      wallPreview.nextElementSibling.hidden = true;
+      return;
+    }
+    let index = Math.max(0, examples.findIndex(r => r.grade === 'V5'));
+    function render(offset) {
+      index = (index + offset + examples.length) % examples.length;
+      const { grade, holds } = examples[index];
+      $('sample-board').replaceChildren(...holds.map(([id, role]) => {
+        const p = holdMap.get(String(id));
+        const ring = document.createElement('i');
+        ring.className = 'sample-ring ' + roleName[role];
+        ring.style.left = (p.x - board.left) * 100 / (board.right - board.left) + '%';
+        ring.style.top = (board.top - p.y) * 100 / (board.top - board.bottom) + '%';
+        return ring;
+      }));
+      $('example-grade').textContent = grade;
+      $('example-caption').textContent = 'Community climb · ' + holds.length + ' holds';
+    }
+    $('previous-example').addEventListener('click', () => render(-1));
+    $('next-example').addEventListener('click', () => render(1));
+    render(0);
+  }
   try {
     dataset = window.CLIMBGEN_DATA;
     if (!dataset?.placements?.length || !dataset?.routes?.length) throw new Error('Bundled TB2 data is missing');
@@ -998,7 +1156,10 @@
     initHoldProfiles();
     routeGenerator = ClimbGenRouteGenerator.create(dataset, { placements: holdMap });
     const styles = ClimbGenRouteGenerator.styles;
-    $('style-select').replaceChildren(...Object.entries(styles).map(([id, style]) => new Option(style.label, id)));
+    $('style-select').replaceChildren(...ClimbGenRouteGenerator.menuStyles.map(id => new Option(styles[id].label, id)));
+    makeOptions('style');
+    makeOptions('grade');
+    loadRecent();
     function describeStyle() {
       $('style-description').textContent = styles[$('style-select').value].description;
     }
@@ -1007,6 +1168,7 @@
     $('board-3d-toggle').disabled = !holdGeometry;
     drawBoard();
     $('tb2-continue').disabled = false;
+    showCommunityExamples();
   } catch (error) {
     console.error('ClimbGen TB2 initialization failed', error);
     showLoadError();

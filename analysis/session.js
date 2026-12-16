@@ -85,9 +85,10 @@
       }
       corners=marks.map(({x,y})=>({x,y}));
     }
+    const tracker=typeof saved.sampling?.tracker==='string' ? saved.sampling.tracker : 'Saved pose data';
     return {
       session:{schemaVersion:1,board,video,range:bounds,climber:{heightCm:saved.climber.heightCm,weightKg:saved.climber.weightKg??null},
-        sampling:{targetFps:12,tracker:'MediaPipe Pose Landmarker Lite',execution:'saved review'},
+        sampling:{targetFps:12,tracker,execution:'saved review'},
         frames,edits,poseCoverage:count/frames.length},
       corners,
       resumeTime:validNumber(saved.reviewTime,0,video.duration)?saved.reviewTime:bounds.start,

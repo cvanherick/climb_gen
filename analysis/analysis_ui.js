@@ -2,6 +2,7 @@
 (function (root) {
   const M=root.ClimbGenAnalysisModel, V=root.ClimbGenVideo, R=root.ClimbGenReconstruction;
   const Sessions=root.ClimbGenAnalysisSession, Review=root.ClimbGenMoveReview;
+  const PoseSource=root.ClimbGenPoseSource;
   const wire='leftHand rightHand leftFoot rightFoot'.split(' ');
   const label={leftHand:'Left hand',rightHand:'Right hand',leftFoot:'Left foot',rightFoot:'Right foot'};
   const hand='#67e8f9', foot='#e7a5ff', gold='#ffc761';
@@ -19,24 +20,44 @@
     let activeKey='', activeRoute=null, hoveredHold=null;
     let moments=[], selectedMoment=null, comparison=null, looping=false, openingTimer;
     let calibrationCursor=null, alignmentError='', focusRange=true;
-    let screen='video', trackPreview=false;
+    let screen='video', trackPreview=false, panel='move-review', opening=null, currentFile=null;
     const player=V.attach(video,render);
     const getHoldList=()=>[...holds.keys()].map(String).sort((a,b)=>Number(a)-Number(b));
     for(const id of getHoldList()) $('edit-hold').add(new Option('#'+id,id));
     function setStatus(message) { $('status').textContent=message; }
+    function showPanel(next) {
+      panel=next;
+      if (next==='review-tools-grid') $('frame-details').open=true;
+      workflow();
+      player.refresh();
+    }
+    $('sections').addEventListener('click',event=>{
+      const button=event.target.closest('[data-panel]');
+      if(button) showPanel(button.dataset.panel);
+    });
+    $('return').addEventListener('click',()=>{
+      if (!session || controller || restoring || opening) return;
+      draft=null; preview=null; selectedCorner=null;
+      calibrationUI();
+      setStatus('Showing your last completed analysis.');
+      showScreen('review');
+    });
     function workflow() {
       const aligned=Boolean(metadata && calibration && !draft);
       const review=screen==='review' && Boolean(session);
       const previewVisible=screen==='align' || review || (screen==='track' && trackPreview && !controller);
       $('upload-screen').hidden=screen!=='video';
       $('resume').hidden=!metadata;
+      $('return').hidden=!session || review || Boolean(controller || restoring);
       $('screen-nav').hidden=screen==='video';
       $('workspace').hidden=screen==='video';
       $('workspace').dataset.screen=screen;
       for (const stage of ['align','track','review']) $(stage+'-screen').hidden=screen!==stage;
       $('prev-screen').disabled=Boolean(controller || restoring);
       $('prev-screen').textContent=screen==='review' ? '← Analysis settings' : screen==='track' ? '← Board alignment' : '← Change video';
-      $('clip-name').textContent=metadata?.name??'';
+      $('clip-name').textContent=metadata ? metadata.name+' · '+metadata.duration.toFixed(1)+' s' : '';
+      $('markers').hidden=!review;
+      $('phases').hidden=!review || !selectedMoment || panel!=='move-review';
       $('restore').hidden=!metadata;
       $('media-grid').hidden=!previewVisible;
       $('time-card').hidden=!previewVisible;
@@ -45,12 +66,19 @@
       $('preview-toggle').setAttribute('aria-expanded',String(trackPreview));
       $('preview-toggle').textContent=trackPreview?'Hide preview':'Preview or trim clip';
       $('correct-alignment').textContent=aligned?'Adjust board corners':'Align board for hold loads';
-      const feedbackSlot=$(screen==='track'?'run-feedback':screen==='review'?'review-feedback':'upload-feedback');
+      const feedbackSlot=$(screen==='track'?'run-feedback':screen==='review'?'review-feedback':screen==='align'?'align-feedback':'upload-feedback');
       if ($('status').parentElement!==feedbackSlot) feedbackSlot.append($('progress'),$('status'));
-      $('spatial').hidden=!(review && aligned);
-      for (const id of ['overlay-settings','move-review','review-tools-grid']) $(id).hidden=!review;
-      for (const id of ['demands','contact-editor']) $(id).hidden=!(review && aligned);
-      if (review && aligned) ensureBoard();
+      $('overlay-settings').hidden=$('insights').hidden=!review;
+      $('contact-editor').hidden=!(review && aligned);
+      if(review && !aligned && ['spatial','demands'].includes(panel)) panel='move-review';
+      for(const button of $('sections').children){
+        const key=button.dataset.panel;
+        button.hidden=!aligned && ['spatial','demands'].includes(key);
+        button.setAttribute('aria-pressed',String(panel===key));
+        $(key).hidden=!review || key!==panel || button.hidden;
+      }
+      if (review && aligned && panel==='spatial') ensureBoard();
+      if (review && panel==='move-review') revealSelectedMoment();
       for (const step of $('workflow').children) {
         const active = step.dataset.phase === screen;
         if (active) step.setAttribute('aria-current','step');
@@ -62,17 +90,27 @@
     }
     function showScreen(next) {
       screen=next;
-      if (next!=='review') {setLoop(false);video.pause();}
+      if (metadata) timeline();
+      if (next!=='review') {
+        setLoop(false);video.pause();
+        $('timebar').style.removeProperty('--review-from');
+        $('timebar').style.removeProperty('--review-to');
+      } else renderReview();
       if (next==='track') trackPreview=false;
       setBusy(Boolean(controller)); showRange(); player.refresh();
-      if (visible) $(next==='video'?'upload-heading':next+'-heading').focus();
+      if (visible) {
+        $(next==='video'?'upload-heading':next+'-heading').focus({preventScroll:true});
+        $('view').scrollIntoView({block:'start'});
+      }
     }
     $('prev-screen').addEventListener('click',()=>{
+      setStatus('');
       if (screen==='align') showScreen('video');
       else if (screen==='track') beginAlignment();
       else showScreen('track');
     });
     $('resume').addEventListener('click',()=>{
+      setStatus('');
       if (draft) showScreen('align');
       else if (session) showScreen('review');
       else if (calibration) showScreen('track');
@@ -100,6 +138,7 @@
     }
     function close() {
       visible=false;
+      opening?.abort();
       video.pause();
       player.cancelStep();
       betaJob?.abort();
@@ -112,14 +151,23 @@
       $('run').textContent=calibration ? (session ? 'Analyze again' : 'Analyze climb') : 'Analyze movement only';
       $('calibrate').disabled=value || restoring || Boolean(draft);
       $('corner-reset').disabled=value || restoring;
-      $('corner-apply').disabled=value || restoring || !draft;
+      $('corner-apply').disabled=value || restoring || !preview;
       $('corner-undo').disabled=value || restoring || !draft?.length;
       $('corner-cancel').disabled=value || restoring;
       $('skip-align').disabled=value || restoring;
       $('cancel').hidden=!value; $('progress').hidden=!value;
+      $('track-screen').classList.toggle('tracking',value);
+      $('advanced').hidden=value;
+      $('run').hidden=value;
+      $('track-heading').textContent=value?'Analyzing your climb':'Ready to analyze';
+      $('form').setAttribute('aria-busy',String(value));
       for(const key of ['play','timebar','speed']) $(key).disabled=value;
       $('height').disabled=value || restoring; $('weight').disabled=value || restoring;
       $('import').disabled=value || restoring || !metadata;
+      $('cruxes').disabled=value || restoring || !metadata;
+      $('clear-cruxes').disabled=$('cruxes').disabled;
+      $('refine-option').hidden=!root.ClimbGenPoseTracker.supportsRefinement;
+      $('refine-contacts').disabled=value || restoring || !calibration || $('cruxes').files.length>0;
       for(const key of ['range-start','range-end','range-full']) $(key).disabled=value || restoring;
     }
     function showRange() {
@@ -138,7 +186,7 @@
       }
     }
     function timelineRange() {
-      return (focusRange && session?.range) || {start:0,end:metadata?.duration??1};
+      return (screen==='review' && focusRange && session?.range) || {start:0,end:metadata?.duration??1};
     }
     function timelinePercent(time) {
       const {start,end}=timelineRange();
@@ -153,9 +201,37 @@
       overlay.width=Math.round(metadata.width*factor);
       overlay.height=Math.round(metadata.height*factor);
     }
-    $('file').addEventListener('change',()=>{
+    $('file').addEventListener('change',async()=>{
       const file=$('file').files[0];
-      if (!file) return;
+      $('file').value='';
+      if (!file || controller || restoring) return;
+      opening?.abort();opening=null;$('resume').disabled=$('return').disabled=false;
+      if (!file.size) return setStatus('This file is empty. Choose another climbing video.');
+      if (!/^video\//.test(file.type) && !/\.(mp4|mov|webm)$/i.test(file.name))
+        return setStatus('Choose an MP4, MOV or WebM video.');
+      // Decode the replacement before releasing a working clip and its review.
+      const check=new AbortController(), probe=document.createElement('video');
+      const candidate=URL.createObjectURL(file);
+      opening=check;
+      probe.muted=true; probe.playsInline=true; probe.preload='auto';
+      $('resume').disabled=$('return').disabled=true;
+      setStatus('Checking the video…');
+      try {
+        await V.loadMetadata(probe,candidate,check.signal,12000);
+        if(!probe.videoWidth || !probe.videoHeight || !Number.isFinite(probe.duration) || probe.duration<=0)
+          throw new Error('No video track');
+        await V.seekDecoded(probe,0,check.signal);
+        check.signal.throwIfAborted();
+      } catch(error) {
+        URL.revokeObjectURL(candidate);
+        if(opening===check)setStatus(check.signal.aborted?'Video selection cancelled.':'Could not read this video. Try an H.264 MP4 or WebM file.');
+        return;
+      } finally {
+        probe.removeAttribute('src');probe.load();
+        if(opening===check){opening=null;$('resume').disabled=$('return').disabled=false;}
+      }
+      currentFile=file;
+      panel='move-review';
       clearTimeout(openingTimer);
       controller?.abort(); controller=null;
       restoring=false;
@@ -168,18 +244,15 @@
       selectedMoment=null; comparison=null; moments=[]; focusRange=true; setLoop(false); renderReview();
       renderDemands();
       clipIdentity=Sessions.fingerprint(file).catch(()=>null);
+      $('cruxes').value='';
+      $('clear-cruxes').hidden=true;
       sampleTimes=[]; $('export').disabled=true; $('beta').disabled=true;
       $('undo-contact').disabled=true;
       $('review-tools').hidden=true;
       $('beta-result').textContent='';
       setBusy(false); player.reset(); calibrationUI(); timeline(); feedback(); showRange();
-      if (!file.size) {
-        video.removeAttribute('src'); video.load();
-        setStatus('This file is empty. Choose another climbing video.');
-        return;
-      }
       setStatus('Opening video…');
-      url=URL.createObjectURL(file);
+      url=candidate;
       openingTimer=setTimeout(()=>{
         if (!metadata) setStatus('The video is taking too long to open. Try a smaller H.264 MP4 or WebM clip.');
       },12000);
@@ -192,13 +265,14 @@
         setStatus('Choose a video with a finite duration and an image track.');
         return;
       }
-      const file=$('file').files[0];
+      const file=currentFile;
+      if(!file || metadata || video.currentSrc!==url)return;
       metadata={name:file?.name,size:file?.size,width:video.videoWidth,height:video.videoHeight,duration:video.duration};
       rangeDraft={start:0,end:video.duration};
       $('timebar').max=String(video.duration);
       setBusy(false); dimensions();
-      $('edit-end').max=String(video.duration);
-      setStatus('Video ready. Mark the board corners for hold analysis, or choose Analyze movement only.');
+      $('edit-end').max=String(Math.ceil(video.duration*1000)/1000);
+      setStatus('');
       editDefaults(); showRange(); beginAlignment();
     });
     video.addEventListener('loadeddata',()=>{calibrationUI();player.refresh();});
@@ -222,56 +296,77 @@
       const clip={...metadata};
       const bounds={...rangeDraft};
       const previewTime=player.time;
+      const cachedPose=$('cruxes').files[0];
+      const refineContacts=Boolean(root.ClimbGenPoseTracker.supportsRefinement && calibration && $('refine-contacts').checked && !cachedPose);
       let decoder=source;
       const height=$('height').valueAsNumber, weight=$('weight').valueAsNumber;
       let finished=false;
-      setBusy(true); video.pause(); $('progress').value=0;
+      setBusy(true); video.pause(); $('progress').removeAttribute('value');
+      $('cancel').focus({preventScroll:true});
       player.cancelStep();
       setStatus('Preparing the video decoder…');
       document.body.append(source);
       try {
-        try {
-          await V.loadMetadata(source,url,analysis.signal);
-          await V.seekDecoded(source,bounds.start,analysis.signal);
-        } catch {
-          analysis.signal.throwIfAborted();
-          decoder=video;
-          source.removeAttribute('src');source.load();
-          setStatus('Using the preview player to decode this clip…');
-          await V.seekDecoded(decoder,bounds.start,analysis.signal);
+        let frames, execution, tracker='MediaPipe Pose Landmarker';
+        if(cachedPose) {
+          setStatus('Reading Cruxes tracking…');
+          if(cachedPose.size>128*1024*1024)throw new Error('The Cruxes export exceeds 128 MB.');
+          let payload;
+          try { payload=JSON.parse(await cachedPose.text()); }
+          catch { throw new Error('Choose a valid Cruxes landmarks JSON.'); }
+          frames=PoseSource.importCruxes(payload,clip,bounds);
+          execution='import';tracker='Cruxes landmark cache';
+        } else {
+          try {
+            await V.loadMetadata(source,url,analysis.signal);
+            await V.seekDecoded(source,bounds.start,analysis.signal);
+          } catch {
+            analysis.signal.throwIfAborted();
+            decoder=video;
+            source.removeAttribute('src');source.load();
+            setStatus('Using the preview player to decode this clip…');
+            await V.seekDecoded(decoder,bounds.start,analysis.signal);
+          }
+          setStatus('Loading the local pose tracker…');
+          frames=await root.ClimbGenPoseTracker.analyze(decoder,analysis.signal,(count,fraction,backend,quality)=>{
+            if (controller!==analysis) return;
+            execution=backend;
+            if(quality)tracker='MediaPipe Pose Landmarker '+quality;
+            $('progress').value=fraction;
+            if(backend==='loading main-thread tracker') setStatus('Loading the fallback pose tracker…');
+            else if(backend==='loading contact tracker') setStatus('Loading the RTMPose hand and foot model…');
+            else if(count===1 || count%6===0) setStatus('Tracking pose · '+Math.round(fraction*100)+'%');
+          },bounds,calibration,refineContacts);
         }
-        setStatus('Loading the local pose tracker…');
-        let execution;
-        const frames=await root.ClimbGenPoseTracker.analyze(decoder,analysis.signal,(count,fraction,backend)=>{
-          if (controller!==analysis) return;
-          execution=backend;
-          $('progress').value=fraction;
-          if(backend==='loading main-thread tracker') setStatus('Loading the fallback pose tracker…');
-          else if(count===1 || count%6===0) setStatus('Tracking pose · '+Math.round(fraction*100)+'%');
-        },bounds);
         analysis.signal.throwIfAborted();
+        const refinedSamples=frames.filter(frame=>frame.contactPoints).length;
+        if(refinedSamples)tracker+=' + RTMPose';
         const smoothed=M.smooth(frames);
         if(!smoothed.some(f=>f.image)) throw new Error('No climber was detected. Try a brighter clip with the climber larger in frame.');
-        setStatus('Matching contacts and estimating steady hold loads…');
+        $('progress').removeAttribute('value');
+        setStatus(calibration?'Matching contacts and estimating steady hold loads…':'Finding movement highlights…');
         await new Promise(resolve=>setTimeout(resolve,0));
         analysis.signal.throwIfAborted();
         const completedSession={ schemaVersion:1, board:Sessions.board,
           video:clip, range:bounds, climber:{heightCm:height,weightKg:Number.isFinite(weight)?weight:null},
-          sampling:{targetFps:12,tracker:'MediaPipe Pose Landmarker Lite',execution}, frames:smoothed,
+          sampling:{targetFps:12,tracker,execution,refinedSamples}, frames:smoothed,
           edits:session?.edits ?? [] };
         clipIdentity.then(fingerprint=>{clip.fingerprint=fingerprint;});
-        session=completedSession;
+        session=completedSession;selectedMoment=null;
         const coverage=smoothed.filter(f=>f.image).length/smoothed.length;
         session.poseCoverage=coverage;
         sampleTimes=frames.map(f=>f.t);
         session.motion=M.motion(smoothed,clip.width/clip.height);
         focusRange=true; rebuild(); showRange();
-        if(decoder===video || player.time<bounds.start || player.time>bounds.end) player.seek(Math.max(bounds.start,Math.min(bounds.end,previewTime)));
-        const coverageText=Math.round(coverage*100)+'% pose coverage.';
-        const alignmentHint=calibration ? '' : ' Mark the board corners to identify TB2 contacts and estimate hold loads.';
+        panel='move-review';
+        player.seek(selectedMoment?.time ?? bounds.start);
+        const refinedText=refineContacts ? (refinedSamples ? ` ${refinedSamples} samples refined by RTMPose.` : ' Used the standard tracker for all samples.') : '';
+        const coverageText=Math.round(coverage*100)+'% pose coverage.'+refinedText;
+        const alignmentHint=!calibration ? ' Mark the board corners to identify TB2 contacts and estimate hold loads.'
+          : !smoothed.some(frame=>frame.world) ? ' This tracking export has no world landmarks for hold-load estimation.' : '';
         setStatus(coverage<.55
           ? 'Tracking is intermittent. '+coverageText+' Try a shorter, brighter section with the climber fully visible.'+alignmentHint
-          : 'Analysis ready. '+coverageText+alignmentHint);
+          : (refinedText+alignmentHint).trim());
         finished=true;
       } catch(error) {
         if(controller===analysis) {
@@ -300,6 +395,17 @@
         catch(error) { setStatus(error.message); }
       });
     }
+    $('cruxes').addEventListener('change',()=>{
+      $('clear-cruxes').hidden=!$('cruxes').files.length;
+      $('refine-contacts').disabled=!calibration || $('cruxes').files.length>0;
+    });
+    $('clear-cruxes').addEventListener('click',()=>{
+      $('cruxes').value='';
+      $('clear-cruxes').hidden=true;
+      $('refine-contacts').disabled=!calibration;
+      $('cruxes').focus();
+      setStatus('Browser tracking selected.');
+    });
     $('import').addEventListener('change',async()=>{
       const file=$('import').files[0], clip=metadata;
       $('import').value='';
@@ -316,12 +422,12 @@
           root.ClimbGenCalibration.calibrate(result.corners,clip.width/clip.height):null;
         video.pause();
         player.cancelStep();
-        session=result.session;
+        session=result.session;panel='move-review';selectedMoment=null;
         calibration=restoredCalibration; corners=result.corners??[]; draft=null;preview=null;hoveredHold=null;
         rangeDraft={...session.range}; focusRange=true;
         $('height').value=String(session.climber.heightCm);
         $('weight').value=session.climber.weightKg??'';
-        $('show-holds').checked=Boolean(calibration);
+        $('show-holds').checked=false;
         sampleTimes=session.frames.map(f=>f.t);
         session.motion=M.motion(session.frames,clip.width/clip.height);
         calibrationUI(); rebuild(); showRange(); player.seek(result.resumeTime);
@@ -400,6 +506,12 @@
       } catch { setStatus('Fullscreen is not available in this browser.'); }
     });
     for (const id of ['pose','com','trail','motion','holds','forces']) $('show-'+id).addEventListener('change',()=>player.refresh());
+    $('track-point').addEventListener('change',()=>player.refresh());
+    $('tracking-gap').addEventListener('click',()=>{
+      const gap=session?.tracking?.gap;
+      if(!gap)return;
+      setLoop(false);player.seek((gap.start+gap.end)/2);stage.scrollIntoView({block:'nearest'});
+    });
     $('force-side').addEventListener('change',()=>player.refresh());
     for (const button of $('camera').querySelectorAll('[data-camera]')) {
       button.addEventListener('click',()=>view3D?.preset(button.dataset.camera));
@@ -413,21 +525,22 @@
       event.preventDefault(); webglUnavailable=true; syncMode(); player.refresh();
     });
     function calibrationUI() {
-      $('calibration-status').textContent=draft?.length===4
-        ? preview ? 'Check the projected holds, then confirm your corners. To adjust a corner, select it or press 1–4 and use the arrow keys.'
-          : alignmentError+' Select a corner to move it, or undo the last corner.'
-        : draft ? (video.readyState<2 ? 'If the preview is blank, press Play and pause on a clear view of the board. ' : '')+
-          (draft.length===0 ? 'Mark the upper-left corner first. Then mark the other three corners in any order.' :
-            draft.length+' of 4 corners marked. Mark the remaining corners in any order.')+
-          ' To use the keyboard, move the cursor with the arrow keys and press Enter.':
-        calibration?'Board aligned. Check that the projected points line up with the holds.':'Mark the corners of the full board face to identify contacts.';
+      const count=draft?.length??corners.length;
+      [...$('corner-progress').children].forEach((step,i)=>step.classList.toggle('done',i<count));
+      $('calibration-status').textContent=count===4
+        ? preview ? selectedCorner==null ? 'Check the dots against the holds. To adjust, select a corner and tap its new position.'
+          : 'Tap the new position for corner '+(selectedCorner+1)+'.'
+          : alignmentError ? alignmentError+' Undo a corner or start over.' : 'Board aligned.'
+        : count ? count+' of 4 marked. Tap the remaining corners in any order.'
+          : 'Tap the upper-left corner of the board first. Exclude the kicker at the bottom.';
       $('calibrate').textContent=calibration?'Correct board corners':'Mark board corners';
       $('calibrate').hidden=Boolean(draft);
       $('corner-apply').hidden=!draft;
       $('corner-apply').textContent=session?'Apply corners and view results':'Confirm corners and continue';
-      $('corner-undo').hidden=!draft;
+      $('corner-undo').hidden=!draft?.length;
       $('corner-cancel').hidden=!draft || !calibration;
-      $('corner-reset').hidden=!calibration;
+      $('corner-reset').hidden=!draft || count<2;
+      $('corner-reset').textContent='Start over';
       $('skip-align').hidden=Boolean(calibration);
       overlay.classList.toggle('marking',Boolean(draft));
       overlay.tabIndex=draft ? 0 : -1;
@@ -446,7 +559,7 @@
       calibrationUI();player.refresh();
     }
     function beginAlignment() {
-      video.pause();setLoop(false);player.cancelStep();draft=corners.slice();selectedCorner=null;
+      setStatus('');video.pause();setLoop(false);player.cancelStep();draft=corners.slice();selectedCorner=null;
       calibrationCursor=draft[0] ?? {x:.14,y:.14};
       showScreen('align');
       refreshDraft(); if (visible) overlay.focus({preventScroll:true});
@@ -462,8 +575,8 @@
     });
     $('skip-align').addEventListener('click',()=>{
       draft=null;selectedCorner=null;refreshDraft();
-      setStatus('Continue with movement tracking. You can align the board later to calculate hold loads.');
-      showScreen('track');
+      setStatus('Align the board later to estimate hold loads.');
+      showScreen(session?'review':'track');
     });
     $('corner-apply').addEventListener('click',()=>{
       if(!preview) {
@@ -473,15 +586,15 @@
         return;
       }
       calibration=preview;corners=preview.corners;draft=null;selectedCorner=null;
-      $('show-holds').checked=true;
+      $('show-holds').checked=false;
       refreshDraft();rebuild();
-      setStatus(session ? 'Board alignment updated. Contact and load estimates refreshed.' : 'Board aligned. Confirm your height and analyze the clip.');
+      setStatus(session ? 'Board alignment updated. Contact and load estimates refreshed.' : '');
       showScreen(session?'review':'track');
     });
     $('corner-reset').addEventListener('click',()=>{
-      calibration=null;corners=[];hoveredHold=null;
+      hoveredHold=null;
       draft=[];selectedCorner=null;calibrationCursor=starterCorners[0];
-      refreshDraft();rebuild();
+      refreshDraft();overlay.focus({preventScroll:true});
     });
     function imagePoint(event) {
       const bounds=overlay.getBoundingClientRect();
@@ -492,11 +605,9 @@
       return click.x<0 || click.x>1 || click.y<0 || click.y>1 ? null : click;
     }
     function nearestHold(click) {
-      const p=calibration.unproject(click.x,click.y);
-      return [...holds].reduce((best,[id,h])=>{
-        const d=Math.hypot(p.x-h.x,p.y-h.y);
-        return d<best.d ? {id,d}:best;
-      },{d:5}).id;
+      const bounds=overlay.getBoundingClientRect();
+      const scale=Math.min(bounds.width/metadata.width,bounds.height/metadata.height);
+      return M.projectedHold(click,calibration,holds,metadata.width*scale,metadata.height*scale);
     }
     overlay.addEventListener('keydown',event=>{
       if (!draft || controller || restoring) return;
@@ -509,18 +620,20 @@
         const point=calibrationCursor ?? starterCorners[draft.length] ?? starterCorners[0];
         calibrationCursor={x:M.clamp(point.x+arrow[0]*distance,0,1),y:M.clamp(point.y+arrow[1]*distance,0,1)};
         if (selectedCorner!=null) draft[selectedCorner]={...calibrationCursor};
+      } else if (event.key==='Enter' && selectedCorner!=null) {
+        selectedCorner=null; calibrationCursor=starterCorners[draft.length] ?? null;
       } else if (event.key==='Enter' && draft.length<4) {
         draft.push({...(calibrationCursor ?? starterCorners[draft.length])});
         calibrationCursor=starterCorners[draft.length] ?? null;
       } else if (event.key==='Enter' && draft.length===4) {
         $('corner-apply').click(); event.preventDefault(); return;
-      } else if (event.key==='Escape') {
+      } else if (event.key==='Escape' && calibration) {
         $('corner-cancel').click(); event.preventDefault(); return;
       } else return;
       event.preventDefault(); refreshDraft();
     });
     overlay.addEventListener('pointermove',event=>{
-      if(!metadata || !calibration || draft || !$('show-holds').checked)return;
+      if(!metadata || !calibration || draft || !editingMap())return;
       const p=imagePoint(event);
       const id=p && nearestHold(p);
       if(id!==hoveredHold){hoveredHold=id;player.refresh();}
@@ -534,7 +647,7 @@
       if(!click)return;
       if(draft){
         let placedLast=false;
-        if(draft.length<4) {
+        if(draft.length<4 && selectedCorner==null) {
           draft.push(click); calibrationCursor=starterCorners[draft.length] ?? null;
           placedLast=draft.length===4;
         }
@@ -548,9 +661,14 @@
         }
         refreshDraft();
         if(placedLast && preview) $('corner-apply').scrollIntoView({block:'nearest'});
-      } else if(calibration && $('show-holds').checked){
+      } else if(screen==='review' && calibration && editingMap()){
         const id=nearestHold(click);
-        if(id) { showContactEditor(); editDefaults(); $('edit-hold').value=id; }
+        if(id) {
+          if(!editingContact()) editDefaults();
+          showContactEditor(); $('edit-hold').value=id;
+          $('edit-feedback').textContent='Selected #'+id+'. Apply the edit to update your review.';
+          player.refresh();
+        }
       }
     });
     function rebuild() {
@@ -559,6 +677,11 @@
       betaJob?.abort();
       for(const [id,hold] of root.ClimbGenBoard3D.contactPlacements(holdMap,geometry)) holds.set(id,hold);
       const frames=session.frames;
+      session.tracking??=PoseSource.coverage(frames,session.range);
+      const {torso,hands,feet,gap}=session.tracking;
+      $('tracking-coverage').textContent=`Clear tracking in sampled frames · torso ${torso}% · both hands ${hands}% · both feet ${feet}%`;
+      $('tracking-gap').hidden=!gap;
+      if(gap)$('tracking-gap').textContent=`Review tracking gap at ${gap.start.toFixed(1)} s`;
       const {start,end}=session.range;
       session.calibration=calibration ? {corners,estimatedFocalLength:calibration.focalKnown} : null;
       let contacts=M.detectContacts(frames,calibration,holds,geometry,end);
@@ -590,16 +713,19 @@
       $('undo-contact').disabled=!session.edits.length;
       $('beta-result').textContent='';
       comparison=null;
-      moments=Review.moments({contacts,events:session.events,start,end});
+      moments=Review.moments({contacts,events:session.events,start,end,frames});
       selectedMoment=moments.find(moment=>moment.key===previous?.key)
-        ?? moments.find(moment=>previous?.time>=moment.start && previous?.time<=moment.end) ?? moments[0] ?? null;
+        ?? moments.find(moment=>previous?.time>=moment.start && previous?.time<=moment.end) ?? moments.find(moment=>moment.type==='move' && moment.confidence!=='uncertain')
+        ?? moments.find(moment=>moment.type==='rise') ?? moments[0] ?? null;
       setLoop(false); renderDemands(); renderReview(); workflow();
       timeline(); feedback(); editDefaults(); player.refresh();
     }
+    let editOrigin=null;
     function editDefaults(c) {
       if(!metadata) return;
       const t=player.time;
       c??=session?.contacts?.find(c=>c.limb===$('edit-limb').value && c.start<=t && t<c.end);
+      editOrigin=c;
       if(c) $('edit-limb').value=c.limb;
       const bounds=session?.range??{start:0,end:metadata.duration};
       const from=c?.start??M.clamp(t,bounds.start,Math.max(bounds.start,bounds.end-.25));
@@ -607,7 +733,24 @@
       $('edit-end').value=Math.min(bounds.end,c?.end??from+.6).toFixed(3);
       $('edit-hold').value=c?.id??'';
     }
+    $('contact-editor').querySelector('summary').addEventListener('click',()=>{
+      if (!$('contact-editor').open) {
+        setLoop(false);video.pause();editDefaults();
+        $('edit-feedback').textContent='Choose a hold on the video or in the list.';
+      }
+    });
+    function editingContact() {
+      return panel==='review-tools-grid' && $('frame-details').open && $('contact-editor').open;
+    }
+    function editingMap() {
+      return $('show-holds').checked || editingContact();
+    }
+    for(const id of ['frame-details','contact-editor']) $(id).addEventListener('toggle',()=>player.refresh());
     function showContactEditor() {
+      setLoop(false);video.pause();
+      showPanel('review-tools-grid');
+      setStatus('');
+      $('edit-feedback').textContent='Choose a hold on the video or in the list.';
       $('frame-details').open=true;
       $('contact-form').closest('details').open=true;
     }
@@ -620,8 +763,10 @@
       edit.end=Math.min(edit.end,session.range.end);
       M.editContacts(session.contacts,edit);
       session.edits.push(edit);
-      rebuild(); player.seek(edit.start);
-      setStatus(edit.id ? 'Contact correction saved.' : 'Contact marked absent.');
+      rebuild(); player.seek(edit.start);editDefaults(edit);
+      const status=edit.id ? label[edit.limb]+' #'+edit.id+' confirmed.' : 'Contact marked absent.';
+      $('edit-feedback').textContent=status;
+      setStatus(status);
     }
     $('edit-limb').addEventListener('change',()=>editDefaults());
     $('contact-form').addEventListener('submit',event=>{
@@ -629,8 +774,8 @@
       if(!session || !calibration) { setStatus('Track the climber and mark the four board corners first.'); return; }
       const edit={limb:$('edit-limb').value,id:$('edit-hold').value||null,start:$('edit-start').valueAsNumber,
         end:Math.min(metadata.duration,$('edit-end').valueAsNumber)};
-      try { applyCorrection(edit);
-      } catch(error) { setStatus(error.message); }
+      try { applyCorrection(M.preciseEdit(edit,editOrigin));
+      } catch(error) { $('edit-feedback').textContent=error.message; }
     });
     for(const [button,direction] of [['review-prev',-1],['review-next',1]]) {
       $(button).addEventListener('click',()=>{
@@ -651,7 +796,7 @@
       if(!session?.edits.length)return;
       session.edits.pop();
       rebuild();
-      setStatus('Last contact correction undone.');
+      $('edit-feedback').textContent='Last correction undone.'; setStatus('Last correction undone.');
     });
     function setLoop(value) {
       looping=Boolean(value && selectedMoment);
@@ -703,7 +848,7 @@
         'Possible support off the board':'Set the start of the analysis after the climber leaves the mat.',
       };
       empty.textContent=session.loadError ? 'Pose tracking succeeded, but the hold-load calculation failed. You can still review the movement and contacts. Try a shorter section to recalculate.'
-        : 'No hold had enough consecutive reliable samples for a strength estimate. '+
+        : 'No steady load estimate is available. '+
           (recovery[report.mainLimit] ?? 'Try analyzing a steadier section of the climb.');
       if (report.hand) {
         const {hand}=report;
@@ -725,22 +870,16 @@
       }
     }
     function moveDemand(moment) {
-      const strongest=session.loadSummary?.rows.find(row=>row.limb.endsWith('Hand') && row.time>=moment.start && row.time<=moment.end);
-      if (strongest) return strongest;
-      const anchor=moment.arrival??moment.time;
-      let nearest=null;
-      const samples=session.reconstruction;
-      for (let i=V.lowerBound(samples,moment.start,s=>s.t);i<samples.length;i++) {
-        const sample=samples[i];
-        if (sample.t>moment.end) break;
-        if (!sample.forces.balance) continue;
-        if (!nearest || Math.abs(sample.t-anchor)<Math.abs(nearest.t-anchor)) nearest=sample;
-      }
-      if (!nearest) return null;
-      const hand=nearest.forces.balance.contacts.filter(c=>c.limb.endsWith('Hand')).sort((a,b)=>b.magnitude-a.magnitude)[0];
-      const contact=hand && M.contactAt(session.contacts,nearest.t).find(c=>c.limb===hand.limb);
-      return contact ? {id:contact.id,limb:hand.limb,time:nearest.t,low:hand.magnitude,high:hand.magnitude} : null;
+      if (!calibration || moment.type!=='move' || moment.confidence==='uncertain') return null;
+      return session.loadSummary?.rows.find(row=>row.limb.endsWith('Hand') && row.time>=moment.start && row.time<=moment.end);
     }
+    for (const phase of ['setup','arrival']) $(phase+'-frame').addEventListener('click',()=>{
+      const m=selectedMoment;
+      if(!m || m.type==='note')return;
+      setLoop(false); video.pause();
+      player.seek(phase==='setup'?m.time:m.type==='rise'?m.arrival:Math.min(m.to.end-.001,m.arrival+.04));
+      stage.scrollIntoView({block:'nearest'});
+    });
     function renderReview() {
       const list=$('move-list'), state=$('move-state');
       const selectedIndex=moments.indexOf(selectedMoment);
@@ -751,7 +890,7 @@
       state.textContent=!session?'Analyze a clip to review individual moves.':
         !moments.length?(calibration?'No clear transitions in this range. Review uncertain contacts or try a clearer clip.'
           :'Align the board to identify the holds used in each move.'):
-        moments.length+' '+(moments.length===1?'moment':'moments')+' · '+Math.round(session.poseCoverage*100)+'% pose coverage';
+        moments.length+' '+(moments.length===1?'moment':'moments');
       list.replaceChildren();
       for (const [index,moment] of moments.entries()) {
         const item=document.createElement('li'), button=document.createElement('button');
@@ -766,6 +905,10 @@
       }
       const moment=selectedMoment;
       const timebar=$('timebar');
+      $('phases').hidden=!moment || screen!=='review' || panel!=='move-review';
+      $('phase-title').textContent=moment ? (selectedIndex+1)+' / '+moments.length+' · '+momentTitle(moment) : '';
+      $('previous-moment').disabled=selectedIndex<=0;
+      $('next-moment').disabled=selectedIndex>=moments.length-1;
       if (moment && metadata) {
         timebar.style.setProperty('--review-from',timelinePercent(moment.start)+'%');
         timebar.style.setProperty('--review-to',timelinePercent(moment.end)+'%');
@@ -774,22 +917,30 @@
       }
       if (!moment) return;
       const move=moment.type==='move';
+      $('setup-frame').hidden=$('arrival-frame').hidden=moment.type==='note';
+      $('setup-frame').textContent=move?'Setup':'Before';
+      $('arrival-frame').textContent=move?'Landing':'After';
       $('move-title').textContent=momentTitle(moment);
       $('move-confidence').textContent=moment.confidence==='reviewed'?'Reviewed contacts':
-        moment.confidence==='uncertain'?'Check this contact':'Estimated from video';
+        moment.confidence==='uncertain'?'Verify reach in video':'Estimated from video';
       const support=move ? moment.setup.filter(c=>c.limb!==moment.limb && Review.trusted(c)) : [];
       $('move-support').textContent=move && support.length
         ? 'Before the reach: '+support.map(c=>label[c.limb]+' #'+c.id).join(' · ')+'.'
-        : move ? 'The planted limbs are unclear here. Check the video before comparing setups.' : '';
+        : move ? 'The planted limbs are unclear. Check the video before comparing setups.' : '';
       const note=moment.notes[0];
       $('move-tip').textContent=note ? note.observation+' '+note.suggestion
-        : 'Loop the approach and landing to see when you shift weight.';
+        : moment.confidence==='uncertain'
+          ? 'Compare Setup and Landing. If the gold rings miss your hand, edit the contact or adjust the board corners.'
+          : 'Loop the reach at half speed. Check when your hips move over the supporting foot.';
       const load=$('move-load');
       const demand=moveDemand(moment);
-      load.hidden=false;
-      load.textContent=demand
-        ? label[demand.limb]+' carried '+modelLoad(demand.low,demand.high)+' on #'+demand.id+' at '+demand.time.toFixed(2)+' s. Check the feet and hip position as the hand takes the load.'
-        : 'No steady hand-load estimate in this move window. Use the contact timeline to inspect the approach and landing.';
+      load.hidden=!demand;
+      if(demand) {
+        const feet=M.contactAt(session.contacts,demand.time).filter(c=>c.limb.endsWith('Foot') && Review.trusted(c));
+        const setup=feet.length ? 'Compare when you weighted '+feet.map(c=>`${label[c.limb].toLowerCase()} on #${c.id}`).join(' and ')+' relative to the reach.'
+          : 'Review whether your feet came off before this hand took the load.';
+        load.textContent=label[demand.limb]+' · estimated static load '+modelLoad(demand.low,demand.high)+' on #'+demand.id+' at '+demand.time.toFixed(2)+' s. '+setup;
+      }
       $('move-edit').hidden=!move;
       $('move-confirm').hidden=!move || moment.to.source==='manual';
       const request=Review.comparisonRequest(moment,session?.contacts??[]);
@@ -804,19 +955,31 @@
           : 'No useful alternate setup found with the observed footholds. You can still loop and review the move.';
       }
     }
+    function revealSelectedMoment() {
+      const list=$('move-list'), item=list.querySelector('[aria-current=true]');
+      if(!item || !list.clientHeight)return;
+      const top=item.offsetTop-list.offsetTop;
+      if(top<list.scrollTop || top+item.offsetHeight>list.scrollTop+list.clientHeight)list.scrollTop=top;
+    }
     function selectMoment(moment,{focus=false,seek=true}={}) {
       if (!moment) return;
-      setLoop(false); selectedMoment=moment; comparison=null; renderReview();
-      if (seek) player.seek(moment.time);
+      setLoop(false); selectedMoment=moment; comparison=null; renderReview(); revealSelectedMoment();
+      if (seek) {video.pause();player.seek(moment.time);}
       if (focus) $('move-list').querySelector('[aria-current="true"]')?.focus();
     }
+    for(const [id,delta] of [['previous-moment',-1],['next-moment',1]]) $(id).addEventListener('click',()=>{
+      selectMoment(moments[moments.indexOf(selectedMoment)+delta]);
+    });
     $('move-uncertain').addEventListener('click',()=>{
       $('review-next').click();
       $('edit-hold').focus();
     });
     $('move-list').addEventListener('click',event=>{
       const button=event.target.closest('[data-index]');
-      if (button) selectMoment(moments[Number(button.dataset.index)],{focus:true});
+      if (button) {
+        selectMoment(moments[Number(button.dataset.index)],{focus:true});
+        if(event.detail && matchMedia('(max-width:839px)').matches) stage.scrollIntoView({block:'start'});
+      }
     });
     $('move-list').addEventListener('keydown',event=>{
       const index=moments.indexOf(selectedMoment), delta={ArrowDown:1,ArrowUp:-1,ArrowRight:1,ArrowLeft:-1}[event.key];
@@ -863,9 +1026,11 @@
     });
     $('export').addEventListener('click',()=>{
       if (!session) return;
+      // Keep derived data for evaluate_climb_analysis.cjs. Restore recomputes it.
       const payload={...session,reviewTime:player.time};
       const href=URL.createObjectURL(new Blob([JSON.stringify(payload)],{type:'application/json'}));
       const a=document.createElement('a'); a.href=href; a.download='climbgen-analysis-v1.json'; a.click();
+      setStatus('To reopen this review, choose the same video and load the saved file on Align.');
       setTimeout(()=>URL.revokeObjectURL(href),1000);
     });
     $('beta').addEventListener('click',async()=>{
@@ -934,7 +1099,7 @@
         for (const c of events) {
           if (c.end<=range.start || c.start>=range.end) continue;
           const title=(c.category??label[c.limb]+' #'+c.id)+' · '+c.start.toFixed(2)+'–'+c.end.toFixed(2)+' s'+
-            (c.source==='manual'?' · Corrected':'');
+            (c.source==='manual'?' · Corrected':c.limb && !Review.trusted(c)?' · Check contact':'');
           const button=seekButton('',c.limb?c.start+Math.min(.045,(c.end-c.start)/2):c.start);
           button.className=c.limb?'analysis-tick analysis-contact-tick':'analysis-tick';
           button.title=title; button.setAttribute('aria-label',title);
@@ -951,6 +1116,7 @@
             });
           } else {
             button.addEventListener('click',()=>{
+              showPanel('move-review');
               const moment=moments.find(entry=>entry.notes.includes(c));
               if(moment) selectMoment(moment,{seek:false});
             });
@@ -993,6 +1159,7 @@
         detail.textContent=event.observation+' '+event.suggestion;
         const button=seekButton(event.start.toFixed(2)+' s · '+event.category,event.start);
         button.addEventListener('click',()=>{
+          showPanel('move-review');
           const moment=moments.find(entry=>entry.notes.includes(event));
           if(moment) selectMoment(moment,{seek:false});
         });
@@ -1020,13 +1187,32 @@
         ctx.font='10px monospace';ctx.fillStyle='#fff';ctx.strokeStyle='#142021';ctx.lineWidth=2.5;
         ctx.strokeText(id,p.x*w+4,p.y*h-2);ctx.fillText(id,p.x*w+4,p.y*h-2);
       }
+      if(screen==='review' && panel==='move-review' && selectedMoment?.type==='rise' &&
+          t>=selectedMoment.start && t<=selectedMoment.end) {
+        const points=selectedMoment.path;
+        for(let i=1;i<points.length;i++)line(points[i-1],points[i],'#81e2ca',4);
+        for(const p of [points[0],points.at(-1)]) {dot(p,8,'#102b2a');dot(p,5,'#81e2ca');}
+      }
       const projectedBoard=draft?preview:calibration;
       if(projectedBoard){
-        const ids=$('show-holds').checked || Boolean(preview);
+        const ids=Boolean(preview) || (screen==='review' && editingMap());
+        const m=selectedMoment;
+        if (screen==='review' && panel==='move-review' && m?.type==='move' && t>=m.start && t<=m.end) {
+          const points=[m.from,m.to].map(c=>holds.get(c.id)).map(h=>h && calibration.project(h.x,h.y,h.z));
+          if(points.every(Boolean)){
+            const stroke=m.confidence==='uncertain'?gold:'#81e2ca';
+            line(...points,stroke,3,[6,5]);
+            points.forEach((p,i)=>{
+              ctx.strokeStyle=stroke;ctx.lineWidth=3;ctx.beginPath();
+              ctx.arc(...at(p),i?14:10,0,2*Math.PI);ctx.stroke();
+              idAt('#'+(i?m.to:m.from).id,{x:p.x+.01,y:p.y-16/h});
+            });
+          }
+        }
         if(ids) for(const [id,h] of holds){
           const p=projectedBoard.project(h.x,h.y,h.z);
           dot(p,2,'#a7e687bb');
-          if(id===hoveredHold || id===$('edit-hold').value) idAt(id,p);
+          if(!draft && (id===hoveredHold || id===$('edit-hold').value)) idAt(id,p);
         }
         if(!draft) for(const c of active) {
           const h=holds.get(c.id);
@@ -1038,7 +1224,7 @@
         }
       }
       const option=comparison?.option;
-      if (!draft && calibration && option && selectedMoment && t>=selectedMoment.start && t<=selectedMoment.end) {
+      if (screen==='review' && !draft && calibration && option && selectedMoment && t>=selectedMoment.start && t<=selectedMoment.end) {
         const from=holds.get(comparison.request.contacts[option.foot]), to=holds.get(option.holdId);
         if (from && to) {
           const a=calibration.project(from.x,from.y), b=calibration.project(to.x,to.y);
@@ -1067,30 +1253,28 @@
           if(certainty>=.19) dot(point,3,certainty<.5?'#f5a972ac':'#baf884');
         }
       }
-      const center=movement?.center;
-      if(!center || !frame?.image)return;
-      if($('show-trail').checked){
-        let last=null;
-        const data=session.motion, index=V.lowerBound(data, t-2,f=>f.t);
-        for(let i=index;i<data.length && data[i].t<=t;i++){
-          const row=data[i];
-          if(last?.center && row.center && row.t-last.t<.21)line(last.center,row.center,'#ffc761a8',2.3);
-          last=row;
-        }
-      }
-      if($('show-com').checked){dot(center,7,'#1e221b');dot(center,4.5,gold);}
-      if($('show-motion').checked){
-        for(const [v,c,scale] of [[movement.velocity,'#80caff',.5],[movement.acceleration,'#fd9e7c',.18]]){
+      const center=movement?.center, selected=$('track-point').value;
+      const showTrail=$('show-trail').checked, showMotion=$('show-motion').checked;
+      const segments=screen==='review' && session && (showTrail || showMotion) ? PoseSource.trail(session.frames,selected,t,metadata.width/metadata.height) : [];
+      const recent=segments.at(-1), present=recent && t-recent.time<.16 ? recent : null;
+      $('track-reading').textContent=present && frame?.image ? `Recent speed · ${(present.speed*100).toFixed(1)}% of image height per second` : '';
+      if(screen==='review' && showTrail)for(const part of segments)line(part.from,part.to,selected==='center'?gold:color(selected),2.3);
+      if(center && $('show-com').checked){dot(center,7,'#1e221b');dot(center,4.5,gold);}
+      const anchor=selected==='center'?center:present?.to;
+      if(showMotion && anchor && frame?.image){
+        const vectors=selected==='center' ? [[movement?.velocity,'#80caff',.5],[movement?.acceleration,'#fd9e7c',.18]]
+          : [[present?.velocity,'#80caff',.5]];
+        for(const [v,c,scale] of vectors){
           if(!v)continue;
-          const end={x:center.x+M.clamp(v.x*scale,-.18,.18),y:center.y+M.clamp(v.y*scale,-.18,.18)};
-          const angle=Math.atan2((end.y-center.y)*h,(end.x-center.x)*w);
-          line(center,end,c,2.6);
+          const end={x:anchor.x+M.clamp(v.x*scale,-.18,.18),y:anchor.y+M.clamp(v.y*scale,-.18,.18)};
+          const angle=Math.atan2((end.y-anchor.y)*h,(end.x-anchor.x)*w);
+          line(anchor,end,c,2.6);
           for(const offset of [-.48,.48]) line(end,{x:end.x-10*Math.cos(angle+offset)/w,y:end.y-10*Math.sin(angle+offset)/h},c,2.6);
         }
       }
     }
     function drawFlat(active,pose,proposed) {
-      if(flat.hidden)return;
+      if(flat.hidden || $('spatial').hidden)return;
       flat.width=500;flat.height=500;
       const at=(x,y)=>[20+(x+72)*460/144,480-y*460/144];
       const dot=(x,y,r,color)=>{
@@ -1149,21 +1333,22 @@
         return;
       }
       $('timebar').value=String(t);
+      if(screen==='review') $('markers').style.setProperty('--now',timelinePercent(t)+'%');
       $('timebar').setAttribute('aria-valuetext',t.toFixed(2)+' seconds');
       const bounds=session?.range;
-      const outside=Boolean(bounds && (t<bounds.start-.001 || t>bounds.end+.001));
+      const outside=screen!=='review' || Boolean(bounds && (t<bounds.start-.001 || t>bounds.end+.001));
       const frame=outside ? null : M.sample(session?.frames??[],t);
       const sampleIndex=session ? V.lowerBound(session.frames,t,f=>f.t) : 0;
       const movement=M.motionAt(session?.motion??[],frame,t,metadata.width/metadata.height);
       const active=outside ? [] : M.contactAt(session?.contacts??[],t===bounds?.end ? t-.0001:t);
-      const sample=viewSample(t,active);
+      const sample=outside ? {} : viewSample(t,active);
       const fit=frame?.image?sample.pose:null;
       const pose=fit?.quality>=.3 && fit.boneError<=4.5 ? fit:null;
       let forces=fit?sample.forces:null;
       if(forces?.balance && frame.kind==='interpolated' && (movement?.speed==null || movement.speed>.15)) {
         forces={status:'No static estimate between these frames'};
       }
-      const status=frame?.image ? ' · '+(frame.kind==='observed'?'Tracked sample '+(sampleIndex+1):frame.kind==='interpolated'?'Interpolated pose':'Nearest sample') :
+      const status=screen!=='review'?'':frame?.image ? ' · '+(frame.kind==='observed'?'Tracked sample '+(sampleIndex+1):frame.kind==='interpolated'?'Interpolated pose':'Nearest sample') :
         outside ? ' · Outside analyzed range' : session ? ' · No tracked pose' : '';
       $('time').textContent=t.toFixed(3)+' / '+metadata.duration.toFixed(3)+' s'+status;
       $('time').title=meta.presented?'Decoded frame timestamp':'Video seek time';

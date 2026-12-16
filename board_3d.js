@@ -17,10 +17,21 @@
   const mix = (a, b, t) => add(scale(a, 1 - t), scale(b, t));
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const orbitOffset = (yaw, pitch) => [Math.cos(pitch)*Math.sin(yaw), Math.sin(pitch), Math.cos(pitch)*Math.cos(yaw)];
+  // The board is tilted. A low pelvis can be close to mat height in world
+  // coordinates even when the hold is well above the kicker. Move the eye
+  // up, then recompute the optical axis so the subject stays centered.
+  function orbitCamera(target, view) {
+    const eye = add(target, scale(orbitOffset(view.yaw, view.pitch), view.distance));
+    eye[1] = Math.max(2, eye[1]);
+    const forward = unit(sub(target, eye));
+    const right = unit(cross(forward, [0, 1, 0]));
+    return { eye, forward, right, up: cross(right, forward) };
+  }
   const palette = { 5: [.22, 1, .33], 6: [.21, .57, 1], 7: [1, .22, .25], 8: [.99, .29, .84] };
   const skin = [.76, .57, .45], shirt = [.77, .29, .20], pants = [.21, .25, .28], rubber = [.11, .12, .13];
   const shoeUpper = [.86, .55, .21], hair = [.24, .18, .14];
-  const defaultView = { yaw: .47, pitch: .21, distance: 258 };
+  // Start close to face-on so the lower footholds remain readable on phones.
+  const defaultView = { yaw: .19, pitch: -.17, distance: 268 };
   const keyLight = unit([-.48, .38, .94]);
   const lightRight = unit(cross([0, 1, 0], keyLight));
   const lightUp = cross(keyLight, lightRight);
@@ -247,28 +258,74 @@
         this.triangle(b, rings.at(-1)[i].point, rings.at(-1)[next].point, color);
       }
     }
-    jointed(a,b,c,upper,lower,color,reference,sides=12) {
-      const first=unit(sub(b,a)),last=unit(sub(c,b)),middle=unit(add(first,last));
-      // Share a ring at the hinge so the rest of the limb stays connected
-      // when it flexes. Project a common reference into each ring's plane.
-      const path=[...upper.slice(0,-1).map(([t,w,h])=>[mix(a,b,t),first,w,h]),
-        [b,middle,upper.at(-1)[1],upper.at(-1)[2]],
-        ...lower.slice(1).map(([t,w,h])=>[mix(b,c,t),last,w,h])];
-      const hinge=cross(first,last);
-      const stable=Math.hypot(...hinge)>.06 ? unit(hinge) : reference;
-      const rings=path.map(([center,axis,width,depth])=>{
-        const lateral=unit(Math.abs(dot(stable,axis))<.98?cross(stable,axis):cross([0,1,0],axis));
-        const z=cross(axis,lateral);
-        return Array.from({length:sides},(_,i)=>{
-          const angle=i*2*Math.PI/sides,x=Math.cos(angle),y=Math.sin(angle);
-          return {p:add(center,add(scale(lateral,width*x),scale(z,depth*y))),
-            n:unit(add(scale(lateral,x/width),scale(z,y/depth)))};
-        });
-      });
-      for(let j=1;j<rings.length;j++)for(let i=0;i<sides;i++) {
-        const n=(i+1)%sides,corners=[rings[j-1][i],rings[j-1][n],rings[j][n],rings[j][i]];
-        this.quad(...corners.map(v=>v.p),color,corners.map(v=>v.n));
+    // Connect tissue rings with normals from both the circumference and
+    // longitudinal slope. The old radial normals made every muscle look flat.
+    loft(rings, color) {
+      const count = rings[0].length;
+      const normals = rings.map((ring, row) => ring.map((point, i) => {
+        const around = sub(ring[(i+1)%count], ring[(i+count-1)%count]);
+        const along = sub(rings[Math.min(row+1,rings.length-1)][i], rings[Math.max(row-1,0)][i]);
+        return unit(cross(around,along));
+      }));
+      for (let row=1; row<rings.length; row++) {
+        for (let i=0; i<count; i++) {
+          const next = (i+1)%count;
+          this.quad(rings[row-1][i], rings[row-1][next], rings[row][next], rings[row][i],
+            Array.isArray(color[0]) ? color[row] : color,
+            [normals[row-1][i], normals[row-1][next], normals[row][next], normals[row][i]]);
+        }
       }
+    }
+    limb(root, hinge, end, reference, arm, effort) {
+      const upper = unit(sub(hinge,root)), lower = unit(sub(end,hinge));
+      const flexion = clamp((1-dot(upper,lower))*.62,0,1);
+      const flex = flexion * (.45 + .55 * effort);
+      // Keep a body-relative cross section even in near extension. Transport
+      // it through the bend instead of flipping the frame at a straight joint.
+      const turn = cross(upper,lower);
+      const start = Math.abs(dot(upper,reference)) < .96 ? reference : [0,1,0];
+      const lateral = unit(cross(start,upper));
+      function transport(axis) {
+        const v = cross(upper,axis), offset = cross(v,lateral);
+        return unit(add(add(lateral,offset),scale(cross(v,offset),1/Math.max(.001,1+dot(upper,axis)))));
+      }
+      // Distance along bone, width, thickness, offset towards the inside
+      // of the bend. The forearm thickens during a squeeze, even in a hang.
+      const first = arm ? [
+        [0,2.04,2.03,0],[.12,2.37,2.32,0],[.23,2.25,2.15,-.08],
+        [.35,1.92,1.92,-.11],[.48,1.91,2.04+.28*flex,.11*flex],
+        [.60,1.86,2.02+.38*flex,.24*flex],[.72,1.68,1.71+.16*flex,.16*flex],
+        [.84,1.39,1.35,0],[.94,1.35,1.23,-.08]
+      ] : [
+        [0,2.99,3.11,0],[.14,3.32,3.34,.09],[.29,3.24,3.33+.18*flex,-.1],
+        [.47,2.95,3.02,-.24],[.65,2.56,2.66,-.21],[.78,2.26,2.17,-.18],
+        [.90,1.96,1.86,-.06],[.96,1.91,1.85,0]
+      ];
+      const second = arm ? [
+        [.07,1.44,1.38,0],[.19,1.66+.12*effort,1.63+.18*effort,.12],
+        [.31,1.64+.13*effort,1.58+.12*effort,.13],[.48,1.34,1.23,.08],
+        [.67,1.04,.94,0],[.83,.86,.73,0],[.93,.81,.61,0],[1,.75,.56,0]
+      ] : [
+        [.08,1.73,1.61,0],[.20,1.99,1.99,.22],[.32,2.04,2.05+.12*effort,.3],
+        [.44,1.88,1.87,.23],[.60,1.49,1.49,.10],[.77,1.14,1.19,0],
+        [.92,1.02,1.04,0],[1,.95,.96,0]
+      ];
+      function ring(center,axis,width,depth,offset) {
+        const x = transport(axis), y = cross(axis,x);
+        const belly = cross(turn,axis);
+        return Array.from({length:16},(_,i)=>{
+          const theta=i*Math.PI/8;
+          const outward=add(scale(x,Math.cos(theta)),scale(y,Math.sin(theta)));
+          const alignment=dot(outward,belly);
+          const shape=width+(depth-width)*alignment*alignment;
+          return add(add(center,scale(belly,offset)),scale(outward,shape));
+        });
+      }
+      const mid = unit(add(upper,lower));
+      const rings = first.map(([t,w,d,o])=>ring(mix(root,hinge,t),upper,w,d,o));
+      rings.push(ring(hinge,mid,arm?1.37:1.87,arm?1.29:1.8,-.09));
+      for (const [t,w,d,o] of second) rings.push(ring(mix(hinge,end,t),lower,w,d,o));
+      this.loft(rings,arm ? skin : pants);
     }
     ellipsoid(center, size, color, axes = [[1,0,0], [0,1,0], [0,0,1]], rows = 9, columns = 14, hairline) {
       const vertex = (row, col) => {
@@ -469,13 +526,16 @@
     const up = unit(sub(neck, pelvis));
     const back = unit(cross(shoulderSpan, up));
     const centerAt = torsoCurve(pose,p);
+    const engagement = limb => {
+      if (pose.motion?.movingLimb === limb) return pose.motion.activation ?? 1;
+      return pose.freeLimbs?.includes(limb) ? 0 : 1;
+    };
     for (const side of ['left', 'right']) {
       const hip = p(side + 'Hip'), knee = p(side + 'Knee'), ankle = p(side + 'Ankle');
       const shoulder = p(side + 'Shoulder'), elbow = p(side + 'Elbow'), wrist = p(side + 'Wrist');
       const toe = p(side + 'Foot'), heel = p(side + 'Heel');
       if(!detailLimb || detailLimb===side+'Foot') {
-        if(!detailLimb)mesh.jointed(hip,knee,ankle,[[0,2.65,2.4],[.27,3.02,2.65],[.72,2.25,1.93],[1,1.67,1.52]],
-          [[0,1.67,1.52],[.31,1.85,1.93],[.72,1.28,1.25],[1,1.02,.99]],pants,back);
+        if (!detailLimb) mesh.limb(hip,knee,ankle,back,false,engagement(side+'Foot'));
         else mesh.segment(mix(ankle,knee,.68),ankle,[[0,1.8,1.65],[.72,1.23,1.11],[1,.92,.9]],pants,back);
         const shoeAxis = unit(sub(toe, heel)), instep = sub(ankle, heel);
         const shoeTop = unit(sub(instep, scale(shoeAxis, dot(instep, shoeAxis))));
@@ -499,49 +559,53 @@
         }
       }
       if(!detailLimb || detailLimb===side+'Hand') {
-        if(!detailLimb)mesh.jointed(shoulder,elbow,wrist,[[0,1.97,1.87],[.23,2.19,1.88],[.65,1.65,1.60],[1,1.25,1.17]],
-          [[0,1.25,1.17],[.3,1.50,1.20],[.75,.94,.86],[1,.67,.53]],skin,back);
+        if (!detailLimb) mesh.limb(shoulder,elbow,wrist,back,true,engagement(side+'Hand'));
         else mesh.segment(mix(wrist,elbow,.62),wrist,[[0,1.22,1.15],[1,.67,.53]],skin,back);
         drawHand(mesh, pose.hands?.[side], wrist, elbow, Boolean(detailLimb));
         if(!detailLimb) {
-          mesh.ellipsoid(shoulder, [2.33,2.24,2.15], shirt);
-          mesh.segment(shoulder, mix(shoulder, elbow, .34), [[0,2.29,2.09],[.55,2.31,2.08],[1,1.96,1.84]], shirt, back);
+          const arm = unit(sub(elbow, shoulder));
+          const lift = clamp(.5 + .5*dot(arm,up),0,1);
+          const cap = add(mix(shoulder,elbow,.056),scale(up,.32*lift));
+          mesh.ellipsoid(cap,[2.43,2.50,2.37],skin,[unit(shoulderSpan),up,back],10,16);
+          const trap = add(neck,scale(up,1.58 + .36*lift));
+          mesh.segment(trap,shoulder,[[0,1.36,1.31],[.44,1.59,1.78],[.8,2.07,1.99],[1,2.1,2.08]],shirt,back,16);
         }
       }
     }
     if(detailLimb)return mesh;
-    const sides = 20;
-    const torsoRings = [
-      [-.13,.90,2.0,pants],[.02,1.07,2.77,pants],[.15,1.15,2.91,pants],
-      [.19,1.08,2.73,shirt],[.38,.90,2.48,shirt],[.61,.95,2.83,shirt],
-      [.79,1,3.06,shirt],[.93,.97,2.65,shirt],[1.04,.44,1.74,shirt],
-    ].map(([height, width, thickness, color]) => {
+    const leftReach = dot(unit(sub(p('leftElbow'),p('leftShoulder'))),up);
+    const rightReach = dot(unit(sub(p('rightElbow'),p('rightShoulder'))),up);
+    const torsoProfile = [
+      [-.155,.82,1.95,pants],[-.07,1.18,2.96,pants],[.04,1.22,3.35,pants],
+      [.13,1.13,3.11,pants],[.155,1.14,3.14,rubber],[.18,1.10,3.05,rubber],
+      [.21,1.12,3.01,shirt],[.27,1.00,2.79,shirt],[.36,.94,2.71,shirt],
+      [.46,.97,2.89,shirt],[.57,1.05,3.21,shirt],[.7,1.13,3.54,shirt],
+      [.81,1.15,3.6,shirt],[.91,1.09,3.28,shirt],[.98,.92,2.83,shirt],
+      [1.045,.64,2.15,shirt],[1.09,.30,1.63,shirt]
+    ];
+    const torsoRings = torsoProfile.map(([height,width,thickness]) => {
       const center = centerAt(height);
       const trunkUp = unit(sub(centerAt(height+.015),centerAt(height-.015)));
       const span = mix(hipSpan, shoulderSpan, clamp(height, 0, 1));
       const across = scale(sub(span,scale(trunkUp,dot(span,trunkUp))),width/2);
-      const right = unit(across), depthAxis = unit(cross(right, trunkUp));
-      return { color, points: Array.from({ length: sides }, (_, i) => {
-        const theta = i * 2 * Math.PI / sides;
-        const c = Math.cos(theta), s = Math.sin(theta);
-        const frontDepth = s < 0 ? thickness * 1.09 : thickness;
-        return { point: add(center, add(scale(across, c), scale(depthAxis, s * frontDepth))),
-          normal: unit(add(scale(right, c / Math.hypot(...across)), scale(depthAxis, s / frontDepth))) };
-      }) };
+      const depthAxis = unit(cross(across, trunkUp));
+      return Array.from({length:32},(_,i)=>{
+        const theta = -i*Math.PI/16, c = Math.cos(theta), s = Math.sin(theta);
+        // Shoulder blades glide outward and up on the reaching side.
+        const reach = c < 0 ? leftReach : rightReach;
+        const blade = Math.exp(-(((height-.80-.06*reach)/.15)**2 + ((Math.abs(c)-.50-.09*reach)/.27)**2));
+        const groove = Math.exp(-((c/.18)**2));
+        const depth = s > 0 ? thickness + .49*blade - .22*groove : thickness*1.08;
+        return add(center,add(scale(across,c),scale(depthAxis,s*depth)));
+      });
     });
-    for (let row = 1; row < torsoRings.length; row++) {
-      const lower = torsoRings[row - 1], upper = torsoRings[row];
-      for (let i = 0; i < sides; i++) {
-        const next = (i + 1) % sides;
-        const corners = [lower.points[i], upper.points[i], upper.points[next], lower.points[next]];
-        mesh.quad(...corners.map(c => c.point), upper.color, corners.map(c => c.normal));
-      }
-    }
-    const headUp = unit(sub(head, neck));
+    mesh.loft(torsoRings,torsoProfile.map(row=>row[3]));
+    const gaze=pose.motion?.gazeTarget;
+    const nod = gaze ? clamp((gaze.y-head[1])/44,-1,1)*.36*(pose.motion.attention??0) : 0;
+    const headUp = unit(add(unit(sub(head,neck)),scale(back,nod)));
     const headBack = unit(cross(shoulderSpan, headUp));
     const headRight = unit(cross(headUp, headBack));
-    const gaze=pose.motion?.gazeTarget;
-    const lookYaw=gaze ? clamp((gaze.x-neck[0])/36,-1,1)*.30*(pose.motion.attention??0) : 0;
+    const lookYaw=gaze ? clamp((gaze.x-neck[0])/30,-1,1)*.52*(pose.motion.attention??0) : 0;
     const faceRight=add(scale(headRight,Math.cos(lookYaw)),scale(headBack,Math.sin(lookYaw)));
     const faceBack=add(scale(headBack,Math.cos(lookYaw)),scale(headRight,-Math.sin(lookYaw)));
     const faceAxes = [faceRight, headUp, faceBack];
@@ -887,14 +951,18 @@
     upload(boardBuffer, boardMesh(placements, geometry), gl.STATIC_DRAW);
     const center = boardCenter;
     let view, target, pose, route, activeId, balance, pending = 0;
-    let detailLimb = null, detailOffset = null, inspectedHold = null;
+    let detailLimb = null, detailOffset = null, inspectedHold = null, following = false;
+    function followTarget(figure) {
+      const point = name => toWorld([figure.points[name].x,figure.points[name].y,figure.depth?.[name] ?? 0]);
+      // Bias the center slightly toward extended arms, without locking
+      // the camera to a fast moving hand during a reach.
+      return mix(mix(point('pelvis'),point('neck'),.45),
+        mix(point('leftHand'),point('rightHand'),.5),.13);
+    }
     let routeDirty = true, poseDirty = true, forcesDirty = true, shadowsDirty = true;
     const pointers = new Map();
     function camera() {
-      const offset = orbitOffset(view.yaw, view.pitch);
-      const forward = scale(offset, -1);
-      const right = unit(cross(forward, [0, 1, 0]));
-      return { eye: add(target, scale(offset, view.distance)), forward, right, up: cross(right, forward) };
+      return orbitCamera(target, view);
     }
     function redraw() {
       if (pending) return;
@@ -954,6 +1022,7 @@
       shadowsDirty = true;
     }
     function preset(name) {
+      following = false;
       if ((inspectedHold || detailLimb) && name !== 'reset') {
         const side = Math.sign(view.yaw) || 1;
         Object.assign(view, name === 'front' ? { yaw: 0, pitch: -.34 } : { yaw: side * 1.30, pitch: -.23 });
@@ -979,6 +1048,7 @@
       redraw();
     }
     function pan(dx, dy) {
+      following = false;
       const { right, up } = camera();
       const factor = view.distance / (1.5 * (canvas.clientHeight || 1));
       target = add(target, add(scale(right, -dx * factor), scale(up, dy * factor)));
@@ -1041,15 +1111,18 @@
         poseDirty = true;
         redraw();
       },
-      focus(point, distance = 62, depth = point.z ?? 0) {
+      get following() { return following; },
+      follow(figure) {
         if(detailLimb)poseDirty=true;
         detailLimb=null;
         clearHoldInspection();
-        target = toWorld([point.x, point.y, depth]);
-        view.distance = distance;
+        following = true;
+        target = followTarget(figure);
+        view = {yaw:.32,pitch:-.12,distance:146};
         redraw();
       },
       focusHold(id) {
+        following = false;
         const hold = placements.get(String(id)), spec = geometry.holds[id];
         if (!hold || !spec) return;
         if (detailLimb) poseDirty = true;
@@ -1064,6 +1137,7 @@
         redraw();
       },
       focusContact(figure, limb) {
+        following = false;
         const point = key => toWorld([figure.points[key].x, figure.points[key].y, figure.depth?.[key] || 0]);
         const hand = limb.endsWith('Hand') ? figure.hands?.[limb.startsWith('left')?'left':'right'] : null;
         const pads = hand?.digits?.flatMap(digit=>digit.joints.slice(1).map(j=>toWorld([j.x,j.y,j.z]))) ?? [];
@@ -1104,7 +1178,7 @@
       },
       update(nextRoute, nextActive, nextPose, nextBalance) {
         const id = nextActive == null ? null : String(nextActive);
-        if ((inspectedHold || detailLimb) && route !== nextRoute) preset('reset');
+        if ((inspectedHold || detailLimb || following) && route !== nextRoute) preset('reset');
         if (route !== nextRoute || activeId !== id) routeDirty = true;
         if (pose !== nextPose) poseDirty = true;
         if (balance !== nextBalance) forcesDirty = true;
@@ -1112,6 +1186,7 @@
         activeId = id;
         pose = nextPose;
         balance = nextBalance;
+        if (following && pose) target = followTarget(pose);
         if(detailLimb && pose) {
           const {x,y}=pose.points[detailLimb];
           target=add(toWorld([x,y,pose.depth?.[detailLimb]??0]),detailOffset);
@@ -1120,5 +1195,5 @@
       },
     };
   }
-  return { create, contactPlacements, gripPatch, toWorld };
+  return { create, contactPlacements, gripPatch, toWorld, orbitCamera };
 });

@@ -369,6 +369,31 @@
     return out;
   }
   const TRACK = 32, TIMING = 256, BEND_LIMBS = ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'];
+  // A hand moving at steady speed can still whip the elbow around a
+  // tight bend. Give those turns more time without changing the path,
+  // speeding through a planted stance or retiming a ballistic jump.
+  function paceTurns(samples, intervals, dt) {
+    const radius=Math.max(2,Math.round(35/dt));
+    const weights=new Float64Array(intervals.length);
+    for(let i=radius;i<samples.length-radius;i++) {
+      let peak=0;
+      const a=samples[i-radius], b=samples[i], c=samples[i+radius];
+      for(let k=0;k<b.length;k+=3) {
+        const d=j=>a[j]-2*b[j]+c[j];
+        peak=Math.max(peak,Math.hypot(d(k),d(k+1),d(k+2)));
+      }
+      // Soft pacing target in m/s², not a physiological limit.
+      const acceleration=peak*.0254/(radius*dt*.001)**2;
+      const extra=Math.min(.5,Math.sqrt(acceleration/7)-1);
+      if(extra<=0)continue;
+      const width=5*radius;
+      for(let j=Math.max(0,i-width);j<Math.min(weights.length,i+width);j++) {
+        const falloff=Math.cos((j+.5-i)*Math.PI/(2*width))**2;
+        weights[j]=Math.max(weights[j],extra*falloff);
+      }
+    }
+    for(let i=0;i<intervals.length;i++)intervals[i]=Math.max(intervals[i],dt*(1+weights[i]));
+  }
   function* buildPhysics(plan, placements, { overhangDeg = 40, keyframes = null, procedural = false, references = true,
     footCuts = false, staticReplay = false } = {}) {
     const solved = keyframes || PosePhysics.solvePlanSync(plan, placements, { overhangDeg });
@@ -401,9 +426,6 @@
         segment.intent=Motion.describe(segment,supports,IK.DEFAULT_BODY.torsoLength);
         if(staticReplay && segment.intent.technique.includes('(approximate)')) segment.intent.technique='controlled reach';
         segment.reference=references ? Motion.prior(segment.intent,references) : null;
-        const timing=Motion.timing(segment.intent,duration);
-        duration=timing.duration*(staticReplay ? 1.15 : 1);
-        Object.assign(segment,timing);
         if(footCuts && !staticReplay) {
           const feet=['leftFoot','rightFoot'].map(limb=>segment.contacts[limb]!=null && segment.contacts[limb]===step.contacts[limb]
             ? IK.lookup(placements,segment.contacts[limb]) : null);
@@ -411,8 +433,22 @@
           const supportHold=IK.lookup(placements,segment.contacts[supportLimb]);
           segment.swing=Motion.swingPlan(segment,feet,IK.contactAnchor(supportLimb,supportHold));
         }
+        if(references && !segment.swing)segment.intent.transfer=Motion.transferProfile(segment.intent);
+        const timing=Motion.timing(segment.intent,duration,segment.intent.transfer);
+        duration=timing.duration*(staticReplay ? 1.15 : 1);
+        Object.assign(segment,timing,{duration});
+        const next=plan.steps[index+1];
+        if(next?.id!=null && !flagTo) {
+          const target=IK.lookup(placements,next.id);
+          if(target)segment.preview=IK.contactAnchor(next.limb,target);
+        }
       }
       segment.supportFoot = supportFootFor({ step, startTorso: { x: previous.v[0], y: previous.v[1] }, to, contacts: segment.contacts }, placements);
+      const supportId = contacts[segment.supportFoot];
+      const support = supportId != null && IK.lookup(placements, supportId);
+      if (segment.intent && support) {
+        segment.intent.weightShift = signed((support.x - previous.v[0]) / 16, 1);
+      }
       const controlledCatch = segment.catch;
       segment.jumpDuration = Math.max(duration,2050);
       if (segment.swing) segment.catch = .66;
@@ -436,6 +472,9 @@
         leftHand: priorPose.handFrames.leftHand.u, rightHand: priorPose.handFrames.rightHand.u,
       };
       const intervals = [], centers=[priorPose.diagnostics.centerOfMass];
+      const joints=pose=>['leftElbow','rightElbow','leftKnee','rightKnee'].flatMap(k=>
+        [pose.points[k].x,pose.points[k].y,pose.depth[k]]);
+      const turns=segment.intent?.transfer && !segment.swing ? [joints(priorPose)] : null;
       segment.warningSamples=0;
       for (let i = 1; i <= TIMING; i++) {
         const nextPose = framePose(segment, i / TIMING, true);
@@ -445,6 +484,7 @@
           interval = Math.max(interval, jointTravel(nextPose, priorPose, key) * 1000 / speedLimit);
         }
         intervals.push(interval);
+        if(turns)turns.push(joints(nextPose));
         centers.push(nextPose.diagnostics.centerOfMass);
         const diagnostics=nextPose.diagnostics;
         if(diagnostics.maxSegmentResidual>.15 || diagnostics.maxAngleViolationDeg>3 || diagnostics.minArmClearance<-.25)segment.warningSamples++;
@@ -452,6 +492,7 @@
       }
       segment.endGrips = {...segment.startGrips};
       if (isHand) segment.endGrips[step.limb] = priorPose.handFrames[step.limb].u;
+      if(turns)paceTurns(turns,intervals,duration/TIMING);
       for (let i = 1; i < intervals.length; i++) intervals[i] = Math.max(intervals[i], intervals[i - 1] * .945);
       for (let i = intervals.length - 2; i >= 0; i--) intervals[i] = Math.max(intervals[i], intervals[i + 1] * .945);
       segment.frameTimes = [0];
@@ -541,19 +582,34 @@
         : v.map((x, c) => (repaired[i - 1][c] + 2 * x + repaired[i + 1][c]) / 4));
       if(segment.intent) {
         segment.track=optimizeWindow(segment,repaired,segment.track);
-        segment.interpolate=Motion.track(segment.track);
       }
     }
     function optimizeWindow(segment,repaired,smoothed) {
       // Keep the solved stances shared by adjacent moves. Penalize change in
       // joint velocity across the whole window using the actual IK positions.
       const weights={leftElbow:1,rightElbow:1,leftKnee:1,rightKnee:1,pelvis:.6,neck:.6};
-      function score(track) {
+      const tilt=overhangDeg*Math.PI/180, cos=Math.cos(tilt), sin=Math.sin(tilt);
+      const height=(pose,key)=>pose.points[key].y*cos-pose.depth[key]*sin;
+      function score(interpolate) {
         let cost=0,older=null,prior=null,previousAcceleration=null;
+        const collisions=[];
         for(let i=0;i<=TRACK;i++) {
-          const pose=framePose(segment,i/TRACK,true,track[i],true),d=pose.diagnostics;
-          cost+=9*d.maxAngleViolationDeg**2+650*d.maxSegmentResidual**2+40*d.bodyCollision
+          const t=i/TRACK;
+          const pose=framePose(segment,t,true,interpolate(t),true),d=pose.diagnostics;
+          if (i>0 && i<TRACK && d.bodyCollision>.06) collisions.push(i);
+          cost+=9*d.maxAngleViolationDeg**2+650*d.maxSegmentResidual**2+75*d.bodyCollision
             +500*Math.max(0,IK.FOOT_BELOW_HEAD-d.footClearance)**2+12*PosePhysics.wallPenalty(pose);
+          if (segment.swing && prior && t>=.34 && t<segment.catch) {
+            // Score the launch in the gravity frame, not along the wall.
+            // Reward getting under the target while driving up, and avoid
+            // shortcuts that pass through the mats to gain momentum.
+            const up=(height(pose,'pelvis')-height(prior,'pelvis'))*25.4*TRACK/segment.jumpDuration;
+            const lean=Math.atan2(pose.depth.neck-pose.depth.pelvis,pose.points.neck.y-pose.points.pelvis.y);
+            const gap=.0254*Math.hypot(pose.points.neck.x-segment.to.x,pose.points.neck.y-segment.to.y,
+              pose.depth.neck-(segment.to.z || 0));
+            const grounded=Math.min(height(pose,'leftFoot'),height(pose,'rightFoot'))<0;
+            cost-=Motion.launchReward(gap,up,lean,grounded);
+          }
           if(older) {
             const acceleration={};
             for(const [key,weight] of Object.entries(weights)) {
@@ -567,7 +623,7 @@
           }
           older=prior;prior=pose;
         }
-        return cost;
+        return {cost,collisions};
       }
       // Restrict optimization to blends of already solved nearby states;
       // checking whole-window curvature avoids frame-to-frame branch swaps.
@@ -577,8 +633,54 @@
         if(k<8 || k>=12)return x;
         return (twice[i-2][k]+4*twice[i-1][k]+6*x+4*twice[i+1][k]+twice[i+2][k])/16;
       }));
-      return [smoothed,repaired,twice,bendSmoothed].map(track=>({track,cost:score(track)}))
-        .reduce((best,next)=>next.cost<best.cost?next:best).track;
+      const spring=Motion.springTrack(repaired, segment.swing ? segment.jumpDuration : segment.duration);
+      const evaluate=track=>{
+        const interpolate=Motion.bodySpline(track);
+        return {track,interpolate,...score(interpolate)};
+      };
+      let best=[smoothed,repaired,twice,bendSmoothed,spring].map(evaluate)
+        .reduce((best,next)=>next.cost<best.cost?next:best);
+      // A smooth path can still sweep the forearm into the face or cross
+      // the shins. Search alternate bend planes only at affected samples,
+      // spread the correction over time, then rescore the complete move.
+      if (best.collisions.length) {
+        const changes=best.track.map(()=>[0,0,0,0]);
+        for (const i of best.collisions) {
+          const t=i/TRACK, v=best.interpolate(t);
+          const penalty=pose=>{
+            const d=pose.diagnostics;
+            return 75*d.bodyCollision+9*d.maxAngleViolationDeg**2+650*d.maxSegmentResidual**2
+              +12*PosePhysics.wallPenalty(pose)+d.articulationCost;
+          };
+          const base=framePose(segment,t,true,v,true);
+          let lowest=penalty(base);
+          const first=base.diagnostics.minArmClearance<0 ? 0 : 2;
+          for(let k=first;k<first+2;k++) for(const delta of [-.32,.32,-.65,.65]) {
+            const trial=v.slice();
+            trial[8+k]+=delta;
+            if(Math.abs(trial[8+k])>(first===0?2.2:1.4))continue;
+            const cost=penalty(framePose(segment,t,true,trial,true))+delta**2;
+            if(cost<lowest) {
+              lowest=cost;
+              changes[i].fill(0);
+              changes[i][k]=delta;
+            }
+          }
+        }
+        const adjusted=best.track.map((v,i)=>{
+          if(i===0 || i===TRACK)return v;
+          const next=v.slice();
+          for(let j=Math.max(1,i-2);j<=Math.min(TRACK-1,i+2);j++) {
+            const weight=[6,4,1][Math.abs(j-i)]/16;
+            for(let k=0;k<4;k++)next[8+k]+=changes[j][k]*weight;
+          }
+          return next;
+        });
+        const candidate=evaluate(adjusted);
+        if(candidate.cost<best.cost && candidate.collisions.length<=best.collisions.length)best=candidate;
+      }
+      segment.interpolate=best.interpolate;
+      return best.track;
     }
     function trackAt(segment, t) {
       if(segment.interpolate)return segment.interpolate(t);
@@ -593,7 +695,7 @@
       const movement=segment.intent ? Motion.frame(segment.intent,segment.reference,t,segment.release,segment.catch) : null;
       const reachT = movement?.reach ?? ease((t - segment.release) / (segment.catch - segment.release));
       const airborne = t > segment.release && t < segment.catch;
-      const clearance = Math.sin(Math.PI * reachT) ** 2;
+      const clearance = Math.sin(Math.PI * (movement?.clearancePhase ?? reachT)) ** 2;
       let moving;
       if (airborne) {
         moving = {
@@ -607,13 +709,24 @@
       } else moving = t <= segment.release ? segment.from : segment.to;
       frameMap.set('__moving_contact__', moving);
       const frameContacts = { ...segment.contacts, [segment.step.limb]: '__moving_contact__' };
+      // Check the toe until it lands, then start locating the next hold
+      // while weight is still transferring. Share the look across the seam.
+      const previousMove=segments[segment.index - 1];
+      const lastTarget=previousMove?.to ?? segment.from;
+      const look=ease(t/Math.max(.12,segment.release*.88));
+      const preview=segment.preview ?? segment.to;
+      const startLook=previousMove?.preview ? .5 : 0;
+      const nextLook=.5*ease((t-segment.catch)/(1-segment.catch));
+      const aim=axis=>mix(mix(lastTarget[axis],segment.to[axis],mix(startLook,1,look)),preview[axis],nextLook);
+      const gazeTarget={x:aim('x'),y:aim('y')};
       const motion = { movingLimb: segment.step.limb, supportFoot: segment.supportFoot, load: movement?.load??0, drive: movement?.drive??0, airborne,
         grip: 1 - wave(t, segment.release - 0.07, segment.release + 0.12, segment.catch + 0.05),
-        fingerClosure: fingerClosure(segment, t), gazeTarget: segment.to, attention: movement?.attention ?? wave(t, 0, segment.release, 1) };
+        fingerClosure: fingerClosure(segment, t), gazeTarget, attention: .52 + .48 * (movement?.attention ?? wave(t, 0, segment.release, 1)) };
       const { torso, space, bendOffsets: keyedBends } = PosePhysics.inputs(v);
       if (!jointsOnly) motion.gripAxes = reachT < .5 ? segment.startGrips : segment.endGrips;
       if(movement) {
         torso.x+=movement.x;torso.y+=movement.y;torso.theta+=movement.shoulderRoll;
+        torso.hipTheta+=movement.hipRoll;
         space.depth+=movement.depth;space.hipYaw+=movement.hipYaw;space.chestYaw+=movement.chestYaw;
         space.activeRotation=Math.max(movement.load,movement.drive);
         motion.technique=segment.intent.technique;

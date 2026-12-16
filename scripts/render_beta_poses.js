@@ -1,7 +1,7 @@
 /* Draw solved beta poses as side and front views, to check gravity and joints by eye.
 
    node scripts/render_beta_poses.js --label=before [--legacy] [--vectors=local]
-        [--routes=0,41,90] [--png]
+        [--routes=0,41,90] [--procedural] [--no-references] [--png]
 
    Writes local/beta_renders/<label>/route_<index>.svg (git-ignored). With --png
    it also rasterises each SVG with headless Edge. For every move it shows the
@@ -13,6 +13,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
+const os = require('node:os');
 const Planner = require('../planner');
 const IK = require('../ik');
 const Animation = require('../animation');
@@ -26,7 +28,8 @@ const args = Object.fromEntries(process.argv.slice(2).map((arg) => {
 const label = String(args.label || (args.legacy ? 'legacy' : 'current'));
 const routes = String(args.routes || '0,41,90').split(',').map(Number);
 const outDir = path.join(Fixture.ROOT, 'local', 'beta_renders', label);
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+const browser = args.browser || ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'].find(file=>fs.existsSync(file)) || 'google-chrome';
 let PosePhysics = null;
 try { PosePhysics = require('../pose_physics'); } catch (_) { PosePhysics = null; }
 
@@ -115,6 +118,7 @@ function panelBody(pose, settledPose, holdMap, view, w, h, title) {
 function renderRoute(index, fixture) {
   const { data, holdMap, geometry } = fixture;
   const candidate = data.generated[index];
+  if(!candidate)throw new Error(`Unknown bundled route ${index}`);
   const problem = { holds: candidate.holds.map(([id, role]) => ({ id, role })) };
   const plan = Planner.plan(problem, holdMap, { maxExpanded: 500, beamWidth: 30, maxDepth: 24 });
   if (!plan.ok) return { index, ok: false, reason: plan.reason };
@@ -133,7 +137,7 @@ function renderRoute(index, fixture) {
       return { segment: { step: { ...step, movementType: `${step.movementType}${m.catch.dynamic ? ', dynamic' : ''}` } }, mid, settled };
     });
   } else {
-    const timeline = Animation.create(plan, anchors, args.legacy ? { legacy: true } : {});
+    const timeline = Animation.create(plan, anchors, {legacy:Boolean(args.legacy),procedural:Boolean(args.procedural),references:!args['no-references']});
     moves = timeline.segments.map((segment) => {
       const mid = timeline.sample(segment.start + segment.duration * ((segment.release + segment.catch) / 2)).pose;
       const settled = timeline.sample(segment.start + segment.duration - 1e-6).pose;
@@ -145,7 +149,7 @@ function renderRoute(index, fixture) {
   const parts = [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" font-family="Segoe UI, Arial">`,
     '<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"/></marker></defs>',
     `<rect width="${width}" height="${height}" fill="#fff"/>`,
-    `<text x="10" y="22" font-size="15" font-weight="600">Route ${index} (V${candidate.source.grade}) · ${label} · ${moves.length} moves</text>`,
+    `<text x="10" y="22" font-size="15" font-weight="600">Route ${index} (${String(candidate.source.grade).startsWith('V')?'':'V'}${candidate.source.grade}) · ${label} · ${moves.length} moves</text>`,
     `<text x="10" y="40" font-size="11" fill="#555">Each move: side view (wall grey, gravity straight down, dot = centre of mass) above front view. Dark = mid-move, light = settled after the move. Teal arrows = hand load on the hold, purple = foot load.</text>`];
   moves.forEach(({ segment, mid, settled }, i) => {
     const col = i % columns, row = Math.floor(i / columns);
@@ -159,9 +163,13 @@ function renderRoute(index, fixture) {
   const file = path.join(outDir, `route_${index}.svg`);
   fs.writeFileSync(file, parts.join('\n'));
   let png = null;
-  if (args.png && fs.existsSync(EDGE)) {
+  if (args.png) {
     png = file.replace(/\.svg$/, '.png');
-    execFileSync(EDGE, ['--headless=new', '--disable-gpu', '--hide-scrollbars', `--screenshot=${png}`, `--window-size=${width},${height}`, 'file:///' + file.replace(/\\/g, '/')], { stdio: 'ignore', timeout: 60000 });
+    const profile=fs.mkdtempSync(path.join(os.tmpdir(),'climbgen-motion-'));
+    try {
+      execFileSync(browser,['--headless=new','--disable-gpu','--hide-scrollbars','--no-first-run',
+        `--user-data-dir=${profile}`,`--screenshot=${png}`,`--window-size=${width},${height}`,pathToFileURL(file).href],{stdio:'ignore',timeout:60000});
+    } finally { fs.rmSync(profile,{recursive:true,force:true,maxRetries:4}); }
   }
   return { index, ok: true, moves: moves.length, svg: path.relative(Fixture.ROOT, file), png: png && path.relative(Fixture.ROOT, png) };
 }

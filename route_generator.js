@@ -7,6 +7,7 @@
   if (!root.ClimbGenHoldSpectrum && typeof require === 'function') require('./hold_spectrum');
   if (!root.CLIMBGEN_SETTING_DATA && typeof require === 'function') require('./data/tb2-setting-data');
   if (!root.ClimbGenMotion && typeof require === 'function') require('./motion');
+  if (!root.CLIMBGEN_MOVE_PRIOR && typeof require === 'function') require('./data/tb2-move-prior');
   const settingData = root.CLIMBGEN_SETTING_DATA;
   const learnedPool = root.CLIMBGEN_TRANSFORMER_POOL;
   const roles = { start: 5, hand: 6, finish: 7, foot: 8 };
@@ -22,18 +23,21 @@
   }
   const clamp01 = (value) => Math.min(1, Math.max(0, value));
   const styles = {
-    any: { label: 'Any style', description: 'Try a different movement theme each time.' },
-    static: { label: 'Static', description: 'Shorter reaches from stable, supported positions.' },
+    any: { label: 'Surprise me', description: 'Explore a new sequence with a turn, a squeeze, or a change of pace.',
+      seedStyles: ['any', 'compression', 'traverse', 'power', 'sustained'] },
+    static: { label: 'Static', description: 'Shift your weight and use opposing holds to stay in control.',
+      seedStyles: ['static', 'compression', 'sustained'] },
     match: { label: 'Hand match', description: 'Bring both hands onto a roomy hold mid-climb, then release one to continue.',
       intent: 'hand match', seedStyles: ['static', 'any'] },
     dynamic: { label: 'Dyno', description: 'Five to seven holds with a launch, a long catch, and few places to keep your feet.' },
     traverse: { label: 'Traverse', description: 'Link sideways moves before climbing to the finish.', intent: 'rising traverse' },
     compression: { label: 'Compression', description: 'Bring the hands into opposition and support the squeeze with your feet.', intent: 'compression' },
-    footwork: { label: 'Technical footwork', description: 'Place and load a higher foot before reaching.', intent: 'foot-led reach' },
-    cross: { label: 'Cross-through', description: 'Reach one hand across the other through the crux.', intent: 'cross-through' },
+    footwork: { label: 'Technical footwork', description: 'Place and load a higher foot before reaching.', intent: 'foot-led reach', seedStyles: ['footwork','static'] },
+    cross: { label: 'Cross-through', description: 'Reach across your body, then unwind into the next move.', intent: 'cross-through', seedStyles: ['cross','traverse'] },
     power: { label: 'Power', description: 'Link multiple big pulls from established footholds.', intent: 'power sequence' },
     sustained: { label: 'Sustained', description: 'Climb a longer sequence of similarly demanding moves.', intent: 'sustained sequence' },
   };
+  const menuStyles = ['any', 'static', 'footwork', 'cross', 'dynamic'];
   const dynoPatterns = {
     'change of direction': { beats: [[-4, 15], [13, 43], [5, 65]], crux: 1 },
     'rising traverse': { beats: [[8, 14], [29, 38], [38, 61]], crux: 1 },
@@ -55,6 +59,45 @@
   const phrases = Object.keys(patterns).filter(phrase => phrase !== 'hand match');
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const mean = values => values.reduce((sum, n) => sum + n, 0) / Math.max(1, values.length);
+  // Relative displacement only. No other board's placement IDs, grip
+  // strengths or grades are substituted for the Mirror's own hold data.
+  function movePredictor(model) {
+    const sizes=[20,64,48,88];
+    if(model?.version!==1 || !Array.isArray(model.layers) || model.layers.length!==3 ||
+       !model.layers.every((layer,i)=>Array.isArray(layer) && layer[0]?.length===sizes[i+1] &&
+         layer[1]?.length===sizes[i+1] && layer[1].every(Number.isFinite) &&
+         layer[0].every(row=>row.length===sizes[i] && row.every(Number.isFinite))))return null;
+    const layers=model.layers.map(([w,b])=>[Float64Array.from(w.flat()),b]);
+    // Keep one pair of scratch buffers per generator. A predictor is synchronous.
+    const scratch=[new Float64Array(64),new Float64Array(48)];
+    return function predict(line,i,count,span,grade,style) {
+      const a=line[i],b=line[i-1]||a,c=line[i-2]||b,origin=line[0];
+      let x=[(a.x-b.x)/32,(a.y-b.y)/32,(b.x-c.x)/32,(b.y-c.y)/32,(a.x-origin.x)/64,
+        (a.y-origin.y)/96,origin.y/64,span/32,i/8,count/8,+(i===0),+(i===count-1),
+        (Number(grade.slice(1))-5)/5,0,1,0,+(style==='static'),+(style==='dynamic'),
+        +(style==='footwork'),+(style==='cross')];
+      for(let l=0;l<3;l++){
+        const [weights,bias]=layers[l],out=scratch[l]||new Float64Array(88);
+        let k=0;
+        for(let j=0;j<bias.length;j++) {
+          let z=bias[j];
+          for(let h=0;h<x.length;h++)z+=weights[k++]*x[h];
+          out[j]=l===2 ? z : z/(1+Math.exp(-z));
+        }
+        x=out;
+      }
+      const max=Math.max(...x);
+      let sum=0;
+      for(const z of x)sum+=Math.exp(z-max);
+      const norm=max+Math.log(sum);
+      return point=>{
+        const dx=point.x-a.x,dy=point.y-a.y;
+        const col=Math.sign(dx)*Math.min(5,Math.floor((Math.abs(dx)+4)/8));
+        const row=Math.max(-1,Math.min(6,Math.floor((dy+4)/8)));
+        return x[col+5+(row+1)*11]-norm;
+      };
+    };
+  }
   function matchFit(points) {
     return Math.max(0, ...points.filter(point => point.gripPatch?.canMatch)
       .map(point => .4 + .6 * clamp01((point.gripPatch.width - 3.7) / 3)));
@@ -170,8 +213,30 @@
     const footUse = feet.length ? feet.filter(([id]) => footIds.has(String(id))).length / feet.length : 0;
     const limit = .52 + Number(grade.slice(1)) * .025 + (style === 'dynamic' ? .07 : 0);
     const overload = clamp01((peak - limit) / .22);
-    const score = advances.length ? .58 * arc + .48 * finish + .34 * economy + .48 * control + .22 * footUse - .75 * overload : 0;
-    return { score, arc, finish, economy, control, footUse, overload, cruxId: crux?.id, footIds };
+    // Compare consecutive stances in the solved beta. A ladder and a
+    // sequence of weight transfers can have very similar hold spacing.
+    const shifts = [];
+    let prior = plan.initialPose?.torso;
+    let setup = false, payoff = 0;
+    for (const step of steps) {
+      const torso = step.pose?.torso;
+      if (step.limb?.endsWith('Foot')) setup = step.id != null;
+      if (advances.includes(step)) {
+        if (prior && torso) {
+          shifts.push(torso.x - prior.x);
+          if (setup) payoff = Math.max(payoff, clamp01((torso.y - prior.y) / 9));
+        }
+        prior = torso;
+        setup = false;
+      }
+    }
+    const turn = Math.max(0, ...shifts.slice(1).map((dx,i) =>
+      dx * shifts[i] < 0 ? clamp01(Math.min(Math.abs(dx), Math.abs(shifts[i])) / 7) : 0));
+    const rhythm = clamp01((peak - mean(efforts)) / .19);
+    const variety = .4 * turn + .35 * payoff + .25 * rhythm;
+    const score = advances.length ? .58 * arc + .48 * finish + .34 * economy + .48 * control + .22 * footUse
+      + (style === 'dynamic' ? .55 * rhythm : .95 * variety) - .75 * overload : 0;
+    return { score, arc, finish, economy, control, footUse, overload, variety, cruxId: crux?.id, footIds };
   }
   function betaFit(holds, placements, plan, phrase) {
     const steps = plan.steps || [];
@@ -356,6 +421,20 @@
     const coordinates = new Map(data.placements.map(p => [`${p.x},${p.y}`, p.id]));
     const mirror = new Map(data.placements.map(p => [String(p.id), coordinates.get(`${-p.x},${p.y}`)]));
     const corpus = data.layout_id === 10 ? settingData : null;
+    const predict = corpus && data.angle===40 && options.movePrior!==false
+      ? movePredictor(root.CLIMBGEN_MOVE_PRIOR) : null;
+    function movementPrior(holds,line,grade,style) {
+      if(!predict || line.length<3)return 0;
+      const starts=holds.filter(([,r])=>r===roles.start).map(([id])=>placements.get(String(id)));
+      const span=Math.abs(starts[0].x-starts.at(-1).x);
+      let total=0;
+      for(let i=0;i<line.length-1;i++){
+        const logp=predict(line,i,line.length-1,span,grade,style)(line[i+1]);
+        // Cap each move's influence so one unusual crux can survive ranking.
+        total+=Math.tanh((logp+3.5)*.6);
+      }
+      return total/(line.length-1);
+    }
     const fingerprints = new Set();
     const nearBits = learnedPool?.layoutId === data.layout_id && learnedPool?.nearIndex
       ? Uint8Array.from(atob(learnedPool.nearIndex), c => c.charCodeAt(0)) : null;
@@ -469,6 +548,8 @@
         const [dx, dy] = pattern.beats[index];
         const role = index === finishIndex ? roles.finish : roles.hand;
         const target = { x: origin.x + dx * width * side + sway * dy / 72, y: origin.y + dy * rise };
+        const next=predict?.([origin,...line.values()],index,indexes.length,
+          Math.abs(first.x-(split??first).x),grade,style);
         const point = choose(role, target, 21, p => {
           if (role === roles.finish && p.y < origin.y + 50) return false;
           if (role === roles.hand && p.y < origin.y + 6) return false;
@@ -478,13 +559,14 @@
           }
           return hands.some(hand => distance(p, hand) <= stepReach);
         }, p => {
+          const prior=next ? Math.exp(.48*Math.tanh((next(p)+3.5)*.6)) : 1;
           if (style === 'dynamic' && index === pattern.crux && Number.isInteger(p.difficulty?.handTier)) {
-            return 1 + (3 - p.difficulty.handTier) * .35;
+            return prior*(1 + (3 - p.difficulty.handTier) * .35);
           }
           if (phrase === 'compression' && (index === pattern.crux - 1 || index === pattern.crux)) {
-            return 1 + 2.5 * inwardPull(p, index === pattern.crux - 1 ? side : -side);
+            return prior*(1 + 2.5 * inwardPull(p, index === pattern.crux - 1 ? side : -side));
           }
-          return 1;
+          return prior;
         });
         if (!point) return null;
         lastHand = distance(point, hands[1 - lastHand]) <= stepReach ? 1 - lastHand : lastHand;
@@ -535,12 +617,15 @@
           + .12 * clamp01((lengths[0] - Math.max(setup, exit)) / 18)
           + .22 * clamp01(demand / .60) + .11 * (1 - catchTier / 3) * control + .22 * Number(Boolean(launch));
       }
-      return .65 * mean(lengths.map(length => clamp01((54 - length) / 35)))
-        + .35 * mean(reaches.map(step => clamp01(1 - (step.releaseSupportDistance ?? 12) / 30)));
+      const peakDemand = Math.max(...reaches.map(step => step.dynamicDemand ?? 0));
+      return .38 * mean(lengths.map(length => clamp01((54 - length) / 35)))
+        + .32 * mean(reaches.map(step => clamp01(1 - (step.releaseSupportDistance ?? 12) / 30)))
+        + .30 * clamp01(1 - peakDemand / .5);
     }
     function choosePhrase(style, rng, named = false) {
       if (styles[style]?.intent) return styles[style].intent;
-      const choices = style === 'dynamic' ? phrases.slice(0, 3) : phrases;
+      const choices = style === 'dynamic' ? phrases.slice(0, 3)
+        : style === 'static' ? ['compression','foot-led reach','change of direction','rising traverse'] : phrases;
       const recent = (named ? [] : recentRoutes.slice(-2)).map(route => route.intent);
       const fresh = choices.filter(phrase => !recent.includes(phrase));
       return weightedPick(fresh, phrase => {
@@ -583,9 +668,11 @@
         rankedSignatures.add(key);
         const evaluation = evaluator?.score(holds, placements, chosenGrade) || null;
         const repeat = recentOverlap(holds, named);
-        const intent = movementFit(line ?? handLine(holds, placements), phrase);
+        const path=line ?? handLine(holds, placements);
+        const intent = movementFit(path, phrase);
         if (style === 'match' && intent === 0) return;
-        const setterScore = (evaluation?.rankScore ?? 0) + 1.1 * intent - .85 * repeat;
+        const setterScore = (evaluation?.rankScore ?? 0) + 1.1 * intent - .85 * repeat
+          + .36 * movementPrior(holds,path,chosenGrade,style);
         ranked.push({ holds, grade: chosenGrade, source, changed, signature: signature(holds), generatedOnDemand: true,
           evaluation, setterScore });
       }
@@ -742,16 +829,23 @@
         const key = handSignature(holds, mirror);
         if (modelSignatures.has(key) || !novel(holds, key, false, named)) continue;
         modelSignatures.add(key);
+        const path=record.ordered ? orderedLine(holds) : handLine(holds, placements);
         modelCandidates.push({
           holds, grade, signature: signature(holds), generatedOnDemand: true,
           evaluation: evaluator?.score(holds, placements, grade) || null,
           source: { grade, style, movementIntent, gradeConditioned: true, templateKind: record.model, model: record.model },
-          preview: movementFit(record.ordered ? orderedLine(holds) : handLine(holds, placements), movementIntent) - .8 * recentOverlap(holds, named),
+          preview: movementFit(path, movementIntent) - .8 * recentOverlap(holds, named)
+            + .48 * movementPrior(holds,path,grade,style),
         });
       }
       const previewScore = c => (c.evaluation?.rankScore ?? 0) + .75 * c.preview;
       const modelChecks = [];
-      for (const candidate of modelCandidates) candidate.shortlistScore = previewScore(candidate) + .1 * rng();
+      // Sample among strong candidates with a reproducible name seed.
+      // Keep the final grade and beta comparisons free of random noise.
+      for (const candidate of modelCandidates) {
+        const jitter = -Math.log(-Math.log(Math.max(1e-9, rng())));
+        candidate.shortlistScore = previewScore(candidate) + .29 * Math.min(3, jitter);
+      }
       while (modelCandidates.length && modelChecks.length < checks) {
         modelCandidates.sort((a, b) => b.shortlistScore - a.shortlistScore);
         const next = modelCandidates.shift();
@@ -775,6 +869,7 @@
         const eligible = style === 'match' ? betas.filter(plan => betaFit(candidate.holds, placements, plan, 'hand match')) : betas;
         const ranked = eligible.map(plan => {
           const actualFit = betaFit(candidate.holds, placements, plan, movementIntent);
+          const prior = movementPrior(candidate.holds,handLine(candidate.holds,placements,plan),grade,style);
           let motion;
           try { motion = config.assessMotion?.(plan) ?? null; }
           catch (error) {
@@ -790,11 +885,12 @@
           const borrowed = omissions.size && !novel(activeHolds, handSignature(activeHolds, mirror), false, named);
           const score = (styles[style]?.intent ? 2.35 * fit : 1.0 * actualFit + 1.55 * fit)
             + .45 * Number(crux) + .88 * setting.score - .65 * (motion?.cost ?? 0) - .28 * omissions.size;
-          return { plan, actualFit, motion, fit, crux, setting, score, borrowed };
+          return { plan, actualFit, motion, fit, crux, setting, score:score+.42*prior, prior, borrowed };
         }).filter(entry => !entry.borrowed).sort((a, b) => b.score - a.score);
         const selected = ranked[0];
         if (!selected) return null;
-        return { ...candidate, betaPlan: betaPlan.alternatives ? { ...selected.plan, alternatives: ranked.map(p => p.plan) } : betaPlan,
+        return { ...candidate, source:predict ? {...candidate.source,movePrior:selected.prior} : candidate.source,
+          betaPlan: betaPlan.alternatives ? { ...selected.plan, alternatives: ranked.map(p => p.plan) } : betaPlan,
           checksPerformed: attempt + 1, movementFit: selected.actualFit, styleMatched: style === 'any' || selected.fit >= (style === 'footwork' ? .3 : .4),
           styleFit: selected.fit, cruxUsed: selected.crux, motionAssessment: selected.motion, selectionScore: selected.score, setting: selected.setting };
       }
@@ -843,5 +939,5 @@
     }
     return { generate, generatePlayable, grades, countGenerated: () => seen.size, assess: (holds) => assess(holds, placements, { variableLength: true }) };
   }
-  return { create, assess, signature, movementFit, betaFit, forerun, handSignature, styles };
+  return { create, assess, signature, movementFit, betaFit, forerun, handSignature, styles, menuStyles, movePredictor };
 });

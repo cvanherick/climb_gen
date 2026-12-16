@@ -26,49 +26,62 @@
       video.addEventListener('error',failed,{once:true});
       signal?.addEventListener('abort',aborted,{once:true});
       timer=setTimeout(failed,timeoutMs);
-      video.src=source;
+      try { video.src=source; }
+      catch { failed(); }
     });
   }
-  function seekDecoded(video, time, signal, {presentationWaitMs=140}={}) {
+  function seekDecoded(video, time, signal, {presentationWaitMs=140,timeoutMs=8000}={}) {
     return new Promise((resolve, reject) => {
-      let callback, timer;
-      let mediaTime;
+      let callback, deadline, presentationTimer, done=false;
       const cleanup = () => {
-        clearTimeout(timer);
-        if (callback != null) video.cancelVideoFrameCallback(callback);
+        done=true;
+        clearTimeout(deadline);
+        clearTimeout(presentationTimer);
+        if (callback != null) video.cancelVideoFrameCallback?.(callback);
         video.removeEventListener('seeked', seeked);
-        video.removeEventListener('loadeddata', ready);
-        video.removeEventListener('canplay', ready);
+        video.removeEventListener('loadeddata', seeked);
+        video.removeEventListener('canplay', seeked);
         video.removeEventListener('error', failed);
         signal?.removeEventListener('abort', aborted);
       };
-      const finish = () => { cleanup(); resolve({ time: mediaTime ?? video.currentTime, presented: mediaTime != null }); };
+      const finish = mediaTime => { cleanup(); resolve({ time: mediaTime ?? video.currentTime, presented: mediaTime != null }); };
+      const ready = () => !video.seeking && video.readyState>=2 && Math.abs(video.currentTime-time)<.05;
       const seeked = () => {
-        if (video.readyState<2) return;
-        clearTimeout(timer);
-        if (mediaTime != null || !video.requestVideoFrameCallback) finish();
-        else timer = setTimeout(finish, presentationWaitMs);
+        if (!ready() || presentationTimer != null) return;
+        if (!video.requestVideoFrameCallback) finish();
+        else presentationTimer = setTimeout(() => {
+          presentationTimer=null;
+          if (ready()) finish();
+        }, presentationWaitMs);
       };
-      const ready = () => { if (!video.seeking && Math.abs(video.currentTime-time)<.05) seeked(); };
-      const failed = () => { cleanup(); reject(new Error('The browser could not decode this video.')); };
+      const failed = () => { cleanup(); reject(new Error('The browser could not decode this video. Try an H.264 MP4 or WebM clip.')); };
       const aborted = () => { cleanup(); reject(new DOMException('Cancelled', 'AbortError')); };
       if (signal?.aborted) { aborted(); return; }
+      if (video.error || !Number.isFinite(time)) { failed(); return; }
+      time=Math.max(0,Number.isFinite(video.duration) ? Math.min(time,video.duration) : time);
       if (Math.abs(video.currentTime-time)<.0005 && video.readyState>=2 && !video.seeking) {
         finish();
         return;
       }
       signal?.addEventListener('abort', aborted, { once:true });
-      video.addEventListener('seeked', seeked, { once:true });
-      video.addEventListener('loadeddata',ready);
-      video.addEventListener('canplay',ready);
+      video.addEventListener('seeked', seeked);
+      video.addEventListener('loadeddata',seeked);
+      video.addEventListener('canplay',seeked);
       video.addEventListener('error', failed, { once:true });
-      if (video.requestVideoFrameCallback) callback = video.requestVideoFrameCallback((_now, metadata) => {
+      function presented(_now, metadata) {
+        if (done) return;
         callback = null;
-        mediaTime = metadata.mediaTime;
-        if (!video.seeking && video.readyState>=2) finish();
-      });
-      timer = setTimeout(failed, 8000);
-      try { video.currentTime = time; }
+        // A queued callback from the previous frame may arrive mid-seek.
+        if (ready() && Number.isFinite(metadata.mediaTime)) finish(metadata.mediaTime);
+        else callback = video.requestVideoFrameCallback(presented);
+      }
+      deadline = setTimeout(failed, timeoutMs);
+      try {
+        callback = video.requestVideoFrameCallback?.(presented);
+        video.currentTime = time;
+        // Some decoders satisfy the assignment synchronously without an event.
+        seeked();
+      }
       catch { failed(); }
     });
   }
@@ -147,7 +160,7 @@
       reset() { cancelStep(); observedFrame=false; render(0,false); },
       seek(t) { cancelStep(); video.pause(); video.currentTime=t; render(t,false); },
       cancelStep,
-      async step(direction,samples) { if (!stepped) await step(direction,samples); },
+      async step(direction,samples=[]) { if (!stepped) await step(direction,samples); },
     };
   }
   const api = { attach, loadMetadata, lowerBound, seekDecoded };

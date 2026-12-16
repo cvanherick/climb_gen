@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "id": "way-up",
+      "url": "https://zenodo.org/records/15196867",
+      "version": "1.0.0",
+      "license": "CC-BY-4.0",
+      "attribution": ["Anna Maschek", "David Schedl"],
+      "board": "vertical sport-climbing wall",
+      "board_angle_deg": 0,
+      "permitted_use": "Climbing contact annotations and pose-derived features",
+      "training_eligible": true,
+      "redistribution_eligible": true,
+      "manifest": "data/media-research/way-up/manifest.json"
+    },
+    {
+      "id": "kilter-real2sim",
+      "url": "https://huggingface.co/datasets/knightnemo/kilter-climb-real2sim",
+      "version": "ce5449e0c9908af77e9cd2d6209a45e354b97b18",
+      "license": "https://huggingface.co/datasets/knightnemo/kilter-climb-real2sim/blob/ce5449e0c9908af77e9cd2d6209a45e354b97b18/LICENSE.md",
+      "attribution": ["knightnemo/kilter-climb-real2sim", "Original uploader per recording"],
+      "board": "Kilter Board",
+      "board_angle_deg": 40,
+      "permitted_use": "Local research on the published motion, contacts, and calibration annotations",
+      "training_eligible": "research only",
+      "redistribution_eligible": false,
+      "manifest": "data/media-research/kilter-real2sim/manifest.json"
+    },
+    {
+      "id": "cimi4d",
+      "url": "https://arxiv.org/abs/2303.17948",
+      "permitted_use": "Dataset terms pending verified access",
+      "training_eligible": false,
+      "redistribution_eligible": false,
+      "exclusion_reason": "A usable authorized dataset download was unavailable during this run"
+    },
+    {
+      "id": "ascend-motion",
+      "url": "https://arxiv.org/abs/2503.21268",
+      "permitted_use": "Dataset terms pending verified access",
+      "training_eligible": false,
+      "redistribution_eligible": false,
+      "exclusion_reason": "A usable authorized dataset download was unavailable during this run"
+    },
+    {
+      "id": "tb2-community-links",
+      "url": "https://github.com/lemeryfertitta/BoardLib",
+      "permitted_use": "Review candidate URLs listed by board metadata",
+      "training_eligible": false,
+      "redistribution_eligible": false,
+      "manifest": "data/media-research/tb2-media.jsonl",
+      "exclusion_reason": "Each recording requires an explicit permission or licensed download source"
+    }
+  ]
+}

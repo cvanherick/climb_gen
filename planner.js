@@ -59,10 +59,13 @@
     // already occupy the start hold(s), so those are unavailable to the feet.
     const stances = [];
     for (const lf of feet) for (const rf of feet) {
+      // A high toe reserved for a later move can force the starting hands
+      // down beside the hips. Prefer room to hang and load both legs.
+      const cramped = Math.max(0, Math.max(lf.position.y, rf.position.y) - startY + 15);
       const score = distance(lf.position, { x: startX - 10, y: startY - 30 })
         + distance(rf.position, { x: startX + 10, y: startY - 30 })
-        + Math.max(0, lf.position.x - rf.position.x);
-      stances.push({ score, leftFoot: idOf(lf), rightFoot: idOf(rf), matched: idOf(lf) === idOf(rf) });
+        + Math.max(0, lf.position.x - rf.position.x) + 3 * cramped;
+      stances.push({ score, cramped, leftFoot: idOf(lf), rightFoot: idOf(rf), matched: idOf(lf) === idOf(rf) });
     }
     // A board can have one reachable foothold at the start and another high
     // foothold intended for later. Try a toe match after all split stances.
@@ -72,7 +75,8 @@
       const contacts = { leftHand: idOf(left), rightHand: idOf(right), leftFoot: stance.leftFoot, rightFoot: stance.rightFoot };
       const pose = IK.solve(contacts, placements, null, { overhangDeg, useGripPatches: requireMatch });
       if (!feasible(pose)) continue;
-      initial.push({ contacts, initialContacts: contacts, initialPose: pose, visited: new Set(), pose, g: initial.length * .15, path: [], depth: 0 });
+      initial.push({ contacts, initialContacts: contacts, initialPose: pose, visited: new Set(), pose,
+        g: initial.length * .15 + .5 * stance.cramped, path: [], depth: 0 });
       if (initial.length >= (options.numStartingStances ?? 1)) break;
     }
     if (!initial.length) return { ok: false, reason: 'No contact sequence with a reachable starting stance on the selected feet.', expanded: 0 };

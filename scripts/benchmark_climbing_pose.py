@@ -132,14 +132,17 @@ def track_clip(clip, root, output, model, stride, mp, cv2):
     return dict(stats)
 
 
-def run(manifest, model, output, limit, stride):
+def run(manifest, model, output, limit, stride, sequences=None):
     import cv2
     import mediapipe as mp
 
     payload = json.loads(manifest.read_text())
     if payload.get("schema_version") != 1:
         raise ValueError("unsupported Way Up manifest")
-    clips = payload["clips"][:limit]
+    available = payload["clips"]
+    if sequences and not sequences <= {clip["sequence_id"] for clip in available}:
+        raise ValueError("one or more requested sequences are missing from the manifest")
+    clips = [clip for clip in available if not sequences or clip["sequence_id"] in sequences][:limit]
     output.mkdir(parents=True, exist_ok=True)
     report = {"benchmark": "The Way Up visible annotated contacts", "metric": "within 15 pixels of annotated hold box",
               "model": model.name, "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(), "frame_stride": stride,
@@ -168,10 +171,12 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT / "way-up-poses")
     parser.add_argument("--clips", type=int, default=4, help="Number of available clips to process")
     parser.add_argument("--stride", type=int, default=2, help="Take every Nth source frame")
+    parser.add_argument("--sequences", help="Comma-separated sequence IDs from the manifest")
     args = parser.parse_args()
     if args.clips < 1 or args.stride < 1:
         parser.error("--clips and --stride must be positive")
-    run(args.manifest, args.model, args.output, args.clips, args.stride)
+    run(args.manifest, args.model, args.output, args.clips, args.stride,
+        set(args.sequences.split(",")) if args.sequences else None)
 
 
 if __name__ == "__main__":

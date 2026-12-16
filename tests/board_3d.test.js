@@ -6,6 +6,19 @@ const Board = require('../board_3d');
 const IK = require('../ik');
 require('../data/tb2-hold-geometry');
 
+test('camera stays above the mats and tracks the torso from sit start to finish', () => {
+  for (const height of [19, 30, 54, 115]) {
+    const target = Board.toWorld([-18, height, 16]);
+    for (const pitch of [-.62, -.31, -.12, .21]) {
+      const { eye, forward, right, up } = Board.orbitCamera(target, { yaw: .42, pitch, distance: 128 });
+      assert.ok(eye[1] > 0);
+      const distance = Math.hypot(...target.map((v,i) => v - eye[i]));
+      for (const axis of [forward, right, up]) assert.ok(Math.abs(Math.hypot(...axis) - 1) < 1e-8);
+      target.forEach((v,i) => assert.ok(Math.abs(eye[i] + distance * forward[i] - v) < 1e-8));
+    }
+  }
+});
+
 test('the 3D panel rotates 40 degrees from vertical and preserves physical scale', () => {
   const top = Board.toWorld([0, 144, 0]);
   assert.ok(Math.abs(Math.hypot(...top) - 144) < 1e-9);
