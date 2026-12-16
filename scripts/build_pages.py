@@ -111,6 +111,7 @@ shutil.copy2(vectors_data_path, DIST / "data/tb2-hold-vectors.js")
 shutil.copy2(ROOT / "assets/tb2-hold-crops-atlas.webp", DIST / "assets/tb2-hold-crops-atlas.webp")
 
 shutil.copytree(ROOT / "docs/hold-references", DIST / "docs/hold-references")
+shutil.copytree(ROOT / "report", DIST / "report")
 
 shutil.copy2(spectrum_path, DIST / "data/tb2-hold-spectrum.js")
 shutil.copy2(hold_geometry_path, DIST / "data" / hold_geometry_path.name)

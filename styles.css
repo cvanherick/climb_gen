@@ -52,6 +52,8 @@ body { min-height: 100vh; margin: 0; background: var(--bg); color: var(--text); 
 .home-intro h1 { margin: 0 0 36px; font:700 clamp(48px,6.7vw,94px)/.97 var(--display); letter-spacing:-.074em; }
 .home-intro h1 em { color:var(--accent); }
 .home-options { display:grid; gap:12px; }
+.home-report { margin:18px 0 0; font-size:15px; }
+.home-report a { color:var(--mint); text-underline-offset:3px; }
 .home-choice {
   position:relative; display:grid; gap:4px; align-content:center; min-height:100px;
   padding:18px 62px 18px 22px; border:1px solid transparent; border-radius:14px;
