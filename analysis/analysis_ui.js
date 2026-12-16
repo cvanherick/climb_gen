@@ -204,30 +204,48 @@
     $('file').addEventListener('change',async()=>{
       const file=$('file').files[0];
       $('file').value='';
+      await openClip(file);
+    });
+    const dropZone=document.getElementById('video-drop');
+    dropZone.addEventListener('dragover',event=>{
+      if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+    });
+    dropZone.addEventListener('drop',event=>{
+      const file=event.dataTransfer?.files[0];
+      if (!file) return;
+      event.preventDefault();
+      void openClip(file);
+    });
+    async function openClip(file) {
       if (!file || controller || restoring) return;
       opening?.abort();opening=null;$('resume').disabled=$('return').disabled=false;
       if (!file.size) return setStatus('This file is empty. Choose another climbing video.');
       if (!/^video\//.test(file.type) && !/\.(mp4|mov|webm)$/i.test(file.name))
         return setStatus('Choose an MP4, MOV or WebM video.');
-      // Decode the replacement before releasing a working clip and its review.
+      // Read metadata before releasing a working review. Mobile browsers may
+      // defer frame decoding until the visible player is shown or played.
       const check=new AbortController(), probe=document.createElement('video');
       const candidate=URL.createObjectURL(file);
       opening=check;
-      probe.muted=true; probe.playsInline=true; probe.preload='auto';
+      probe.muted=true; probe.playsInline=true; probe.preload='metadata';
+      probe.className='analysis-decoder';
+      probe.setAttribute('aria-hidden','true');
+      document.body.append(probe);
       $('resume').disabled=$('return').disabled=true;
       setStatus('Checking the video…');
       try {
-        await V.loadMetadata(probe,candidate,check.signal,12000);
+        const ready=V.loadMetadata(probe,candidate,check.signal,20000);
+        probe.load();
+        await ready;
         if(!probe.videoWidth || !probe.videoHeight || !Number.isFinite(probe.duration) || probe.duration<=0)
           throw new Error('No video track');
-        await V.seekDecoded(probe,0,check.signal);
         check.signal.throwIfAborted();
       } catch(error) {
         URL.revokeObjectURL(candidate);
         if(opening===check)setStatus(check.signal.aborted?'Video selection cancelled.':'Could not read this video. Try an H.264 MP4 or WebM file.');
         return;
       } finally {
-        probe.removeAttribute('src');probe.load();
+        probe.removeAttribute('src');probe.load();probe.remove();
         if(opening===check){opening=null;$('resume').disabled=$('return').disabled=false;}
       }
       currentFile=file;
@@ -255,10 +273,10 @@
       url=candidate;
       openingTimer=setTimeout(()=>{
         if (!metadata) setStatus('The video is taking too long to open. Try a smaller H.264 MP4 or WebM clip.');
-      },12000);
+      },20000);
       video.src=url;
       video.load();
-    });
+    }
     video.addEventListener('loadedmetadata',()=>{
       clearTimeout(openingTimer);
       if (!Number.isFinite(video.duration) || video.duration<=0 || !video.videoWidth) {
@@ -528,10 +546,11 @@
       const count=draft?.length??corners.length;
       [...$('corner-progress').children].forEach((step,i)=>step.classList.toggle('done',i<count));
       $('calibration-status').textContent=count===4
-        ? preview ? selectedCorner==null ? 'Check the dots against the holds. To adjust, select a corner and tap its new position.'
+          ? preview ? selectedCorner==null ? 'Check the dots against the holds. To adjust, select a corner and tap its new position.'
           : 'Tap the new position for corner '+(selectedCorner+1)+'.'
           : alignmentError ? alignmentError+' Undo a corner or start over.' : 'Board aligned.'
         : count ? count+' of 4 marked. Tap the remaining corners in any order.'
+          : video.readyState<2 ? 'If the preview is blank, press Play and pause on a clear view of the board.'
           : 'Tap the upper-left corner of the board first. Exclude the kicker at the bottom.';
       $('calibrate').textContent=calibration?'Correct board corners':'Mark board corners';
       $('calibrate').hidden=Boolean(draft);
